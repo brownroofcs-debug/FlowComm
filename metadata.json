@@ -1,0 +1,6 @@
+{
+  "name": "Flow Comm",
+  "description": "White-label multi-tenant AI voice campaign, inbound routing, and analytics platform.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

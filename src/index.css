@@ -1,0 +1,66 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --brand-primary: #3730A3;
+  --brand-primary-hover: #312E81;
+  --brand-accent: #0D9488;
+  --bg-canvas: #F8FAFC;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #F1F5F9;
+  --text-primary: #0F172A;
+  --text-secondary: #475569;
+  --border-subtle: #E2E8F0;
+
+  /* Protected Immutable Semantic Status Colors */
+  --status-success-text: #15803D;
+  --status-success-bg: #DCFCE7;
+  --status-warning-text: #B45309;
+  --status-warning-bg: #FEF3C7;
+  --status-danger-text: #B91C1C;
+  --status-danger-bg: #FEE2E2;
+  --status-info-text: #0369A1;
+  --status-info-bg: #E0F2FE;
+  --status-neutral-text: #475569;
+  --status-neutral-bg: #F1F5F9;
+}
+
+.dark {
+  --brand-primary: #6366F1;
+  --brand-primary-hover: #818CF8;
+  --brand-accent: #14B8A6;
+  --bg-canvas: #0B1120;
+  --bg-surface: #111827;
+  --bg-subtle: #1E293B;
+  --text-primary: #F1F5F9;
+  --text-secondary: #94A3B8;
+  --border-subtle: #1E293B;
+
+  /* Protected Immutable Semantic Status Colors */
+  --status-success-text: #4ADE80;
+  --status-success-bg: #14532D;
+  --status-warning-text: #FBBF24;
+  --status-warning-bg: #451A03;
+  --status-danger-text: #F87171;
+  --status-danger-bg: #450A0A;
+  --status-info-text: #38BDF8;
+  --status-info-bg: #0C4A6E;
+  --status-neutral-text: #94A3B8;
+  --status-neutral-bg: #1E293B;
+}
+
+@layer base {
+  body {
+    font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+  }
+
+  code, pre, .font-mono {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
