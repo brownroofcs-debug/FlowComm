@@ -17,10 +17,13 @@ import {
   tenants,
   voiceProviders,
 } from '../../db/schema.ts';
+import { calculateNativeCostMetadata } from '../adapters/native-voicebot.ts';
 import { getVoiceAdapter } from '../adapters/registry.ts';
+import { NativeEngineProfile } from '../adapters/types.ts';
 import { recordAuditLog } from './audit.ts';
 import { decryptField, encryptField, hmacPhoneHash, maskPhoneNumber } from './crypto.ts';
 import { evaluateDisposition } from './dispositions.ts';
+import { archiveCallRecording, archiveCallTranscript, buildConfirmationWavBuffer } from './media-storage.ts';
 import { enqueueDialJob, getQueueRuntimeInfo } from './queue.ts';
 
 const DAY_NAMES = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'] as const;
@@ -607,6 +610,7 @@ export async function processCampaignBatch(
           campaignId: campaign.id,
           leadId: lead.id,
           agentId: agent.id,
+          providerId: agent.providerId,
           direction: 'outbound',
           leadName: lead.fullName || 'Prospect',
           phoneE164Enc: encryptField(phoneE164),
@@ -624,6 +628,12 @@ export async function processCampaignBatch(
           gstInr: '0.0000',
           internalCostInr: '0.0000',
           marginInr: '0.0000',
+          costMetadataJson: {
+            engine: provider?.code || 'native_voicebot',
+            durationSec: 0,
+            totalCostInr: 0,
+            currency: 'INR',
+          },
           startedAt: now,
           endedAt: now,
         });
@@ -751,7 +761,41 @@ export async function processCampaignBatch(
 
       const tenantCharge = simulatedDuration * ratePerSec;
       const gstInr = tenantCharge * gstPct;
-      const internalCost = simulatedDuration * costPerSec;
+
+      const engineCfg = {
+        ...(providerCfg?.engineConfigJson || {}),
+        ...(agent.engineProfileJson || {}),
+      } as Partial<NativeEngineProfile>;
+      const profile: NativeEngineProfile = {
+        sttDriver: engineCfg.sttDriver || 'gemini_transcribe',
+        llmDriver: engineCfg.llmDriver || 'gemini_4_hydrogen',
+        ttsDriver: engineCfg.ttsDriver || 'gemini_38_tts',
+        telephonyDriver: engineCfg.telephonyDriver || 'sip_trunk',
+        voiceName: engineCfg.voiceName || agent.voiceLabel || 'Kore',
+        languageCode: engineCfg.languageCode || agent.language || 'en-IN',
+      };
+
+      const isNative = !provider || provider.code === 'native_voicebot';
+      const costMetadata = isNative
+        ? calculateNativeCostMetadata({
+            profile,
+            durationSec: simulatedDuration,
+            inputChars: transcriptString.length,
+            outputChars: transcript
+              .filter((t) => t.speaker === 'agent')
+              .map((t) => t.text.length)
+              .reduce((a, b) => a + b, 0),
+            direction: 'outbound',
+          })
+        : {
+            engine: provider.code,
+            durationSec: simulatedDuration,
+            ratePerMinInr: Number(tenant.internalCostPerMinuteInr),
+            totalCostInr: Number((simulatedDuration * costPerSec).toFixed(4)),
+            currency: 'INR',
+          };
+
+      const internalCost = Number(costMetadata.totalCostInr ?? simulatedDuration * costPerSec);
       const margin = tenantCharge - internalCost;
 
       const [createdCall] = await db
@@ -761,6 +805,7 @@ export async function processCampaignBatch(
           campaignId: campaign.id,
           leadId: lead.id,
           agentId: agent.id,
+          providerId: agent.providerId,
           direction: 'outbound',
           leadName: lead.fullName || 'Prospect',
           phoneE164Enc: encryptField(phoneE164),
@@ -778,10 +823,36 @@ export async function processCampaignBatch(
           gstInr: gstInr.toFixed(4),
           internalCostInr: internalCost.toFixed(4),
           marginInr: margin.toFixed(4),
+          costMetadataJson: costMetadata as Record<string, unknown>,
           startedAt: new Date(now.getTime() - simulatedDuration * 1000),
           endedAt: now,
         })
         .returning();
+
+      try {
+        const [recArchive, txArchive] = await Promise.all([
+          archiveCallRecording({
+            tenantId,
+            callId: createdCall.id,
+            audioBuffer: buildConfirmationWavBuffer(440, 1.2),
+            mimeType: 'audio/wav',
+          }),
+          archiveCallTranscript({
+            tenantId,
+            callId: createdCall.id,
+            transcript,
+          }),
+        ]);
+        await db
+          .update(callLogs)
+          .set({
+            recordingStorageKey: recArchive.storageKey,
+            transcriptStorageKey: txArchive.storageKey,
+          })
+          .where(eq(callLogs.id, createdCall.id));
+      } catch {
+        // Non-blocking fallback: DB call row & inline transcriptEnc remain accessible
+      }
 
       await db.update(leads).set({ status: 'completed', updatedAt: new Date() }).where(eq(leads.id, lead.id));
       await db
@@ -1184,13 +1255,40 @@ export async function evaluateAndRouteInboundCall(params: {
   const gstPct = Number(tenant.gstPercent) / 100;
   const tenantCharge = durationSec * ratePerSec;
   const gstInr = tenantCharge * gstPct;
-  const internalCost = durationSec * costPerSec;
+
+  const isNativeInbound = !provider || provider.code === 'native_voicebot';
+  const inboundCostMetadata =
+    turn.costMetadata ||
+    (isNativeInbound
+      ? calculateNativeCostMetadata({
+          profile: {
+            sttDriver: 'gemini_transcribe',
+            llmDriver: 'gemini_4_hydrogen',
+            ttsDriver: 'gemini_38_tts',
+            telephonyDriver: 'sip_trunk',
+            voiceName: agent.voiceLabel || 'Kore',
+            languageCode: agent.language || 'en-IN',
+            ...((providerCfg?.engineConfigJson || {}) as Partial<NativeEngineProfile>),
+            ...((agent.engineProfileJson || {}) as Partial<NativeEngineProfile>),
+          },
+          durationSec,
+          direction: 'inbound',
+        })
+      : {
+          engine: provider.code,
+          durationSec,
+          totalCostInr: Number((durationSec * costPerSec).toFixed(4)),
+          currency: 'INR',
+        });
+
+  const internalCost = Number(inboundCostMetadata.totalCostInr ?? durationSec * costPerSec);
 
   const [createdCall] = await db
     .insert(callLogs)
     .values({
       tenantId: params.tenantId,
       agentId: agent.id,
+      providerId: agent.providerId,
       direction: 'inbound',
       leadName: callerName,
       phoneE164Enc: encryptField(callerE164),
@@ -1207,10 +1305,36 @@ export async function evaluateAndRouteInboundCall(params: {
       gstInr: gstInr.toFixed(4),
       internalCostInr: internalCost.toFixed(4),
       marginInr: (tenantCharge - internalCost).toFixed(4),
+      costMetadataJson: inboundCostMetadata as Record<string, unknown>,
       startedAt: new Date(now.getTime() - durationSec * 1000),
       endedAt: now,
     })
     .returning();
+
+  try {
+    const [recArchive, txArchive] = await Promise.all([
+      archiveCallRecording({
+        tenantId: params.tenantId,
+        callId: createdCall.id,
+        audioBuffer: buildConfirmationWavBuffer(440, 1.2),
+        mimeType: 'audio/wav',
+      }),
+      archiveCallTranscript({
+        tenantId: params.tenantId,
+        callId: createdCall.id,
+        transcript,
+      }),
+    ]);
+    await db
+      .update(callLogs)
+      .set({
+        recordingStorageKey: recArchive.storageKey,
+        transcriptStorageKey: txArchive.storageKey,
+      })
+      .where(eq(callLogs.id, createdCall.id));
+  } catch {
+    // Non-blocking fallback
+  }
 
   // Check if follow-up template matches inbound call disposition
   await dispatchMatchingFollowups({

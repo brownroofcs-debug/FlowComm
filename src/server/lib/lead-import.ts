@@ -64,6 +64,81 @@ function escapeCsvCell(val: unknown): string {
   return safe;
 }
 
+const ALLOWED_UPLOAD_EXTENSIONS = new Set(['.csv', '.xlsx', '.xls', '.xlsm']);
+const ALLOWED_UPLOAD_MIMES = new Set([
+  'text/csv',
+  'application/csv',
+  'text/plain',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-excel.sheet.macroenabled.12',
+  'application/octet-stream',
+]);
+
+export const MAX_LEAD_UPLOAD_BYTES = Math.max(
+  1024 * 1024,
+  Number(process.env.MAX_LEAD_UPLOAD_BYTES || 25 * 1024 * 1024)
+);
+
+export function validateLeadUploadPayload(params: {
+  filename: string;
+  mimeType?: string;
+  csvText?: string;
+  fileBase64?: string;
+}): { ok: true } | { ok: false; reason: string } {
+  const lower = (params.filename || '').trim().toLowerCase();
+  const dotIdx = lower.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? lower.slice(dotIdx) : '';
+
+  if (!ext || !ALLOWED_UPLOAD_EXTENSIONS.has(ext)) {
+    return {
+      ok: false,
+      reason: 'Unsupported file extension. Only .csv, .xlsx, .xls, or .xlsm files are accepted.',
+    };
+  }
+
+  if (params.mimeType) {
+    const cleanMime = params.mimeType.split(';')[0].trim().toLowerCase();
+    if (!ALLOWED_UPLOAD_MIMES.has(cleanMime)) {
+      return {
+        ok: false,
+        reason: 'Unsupported file MIME type. Please upload a valid CSV or Excel spreadsheet.',
+      };
+    }
+  }
+
+  if (params.csvText !== undefined) {
+    const bytes = Buffer.byteLength(params.csvText, 'utf8');
+    if (bytes > MAX_LEAD_UPLOAD_BYTES) {
+      return {
+        ok: false,
+        reason: `CSV payload exceeds the ${Math.round(MAX_LEAD_UPLOAD_BYTES / (1024 * 1024))} MB upload limit.`,
+      };
+    }
+  }
+
+  if (params.fileBase64 !== undefined) {
+    const cleanB64 = params.fileBase64.includes(',')
+      ? params.fileBase64.split(',').pop()!
+      : params.fileBase64;
+    const buf = Buffer.from(cleanB64, 'base64');
+    if (buf.length > MAX_LEAD_UPLOAD_BYTES) {
+      return {
+        ok: false,
+        reason: `Uploaded file exceeds the ${Math.round(MAX_LEAD_UPLOAD_BYTES / (1024 * 1024))} MB upload limit.`,
+      };
+    }
+    if ((ext === '.xlsx' || ext === '.xlsm') && (buf.length < 4 || buf[0] !== 0x50 || buf[1] !== 0x4b)) {
+      return {
+        ok: false,
+        reason: 'Uploaded Excel file failed binary header verification.',
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
 /**
  * High-speed RFC-4180 CSV parser capable of 1,00,000+ rows without excessive memory bloat.
  */

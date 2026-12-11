@@ -1,12 +1,13 @@
 import crypto from 'node:crypto';
 import express, { Router } from 'express';
-import { and, asc, desc, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNull, lt, lte, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../../db/index.ts';
 import {
   agentPromptVersions,
   agents,
   auditLogs,
+  billingStatements,
   callLogs,
   campaignDispatchJobs,
   campaigns,
@@ -24,6 +25,8 @@ import {
   leadLists,
   leads,
   partners,
+  providerSyncLogs,
+  reportDeliveries,
   savedReports,
   sessions,
   tenantDispositions,
@@ -36,12 +39,22 @@ import {
   users,
   voiceProviders,
 } from '../../db/schema.ts';
-import { sanitizeStringForWhiteLabel, toWhiteLabelError } from '../../shared/error-codes.ts';
+import { computeNextRunAt } from '../../shared/billing.ts';
+import {
+  registerForbiddenWhiteLabelTerms,
+  sanitizeStringForWhiteLabel,
+  toWhiteLabelError,
+} from '../../shared/error-codes.ts';
 import { PLATFORM_PERMISSIONS, TENANT_PERMISSIONS } from '../../shared/permissions.ts';
 import { computePromptLineDiff } from '../../shared/prompt-diff.ts';
-import { getVoiceAdapter, listRegisteredAdapters } from '../adapters/registry.ts';
+import { validatePartnerBaseUrl } from '../adapters/claritel.ts';
+import { getProviderMappingSpecs } from '../adapters/mappings.ts';
+import { calculateNativeCostMetadata } from '../adapters/native-voicebot.ts';
+import { getVoiceAdapter, listRegisteredAdapters, registerPartnerAdapter } from '../adapters/registry.ts';
+import { NativeEngineProfile } from '../adapters/types.ts';
 import { listAuthProviders, LocalPasswordProvider } from '../auth/providers.ts';
 import { auditFromRequest, extractRequestIp, recordAuditLog } from '../lib/audit.ts';
+import { getTenantBillingAndStatements } from '../lib/billing-engine.ts';
 import { ensurePlatformSeeded } from '../lib/bootstrap.ts';
 import {
   dispatchMatchingFollowups,
@@ -50,7 +63,28 @@ import {
   haltCampaignDispatchJobs,
   processCampaignBatch,
 } from '../lib/campaign-engine.ts';
+import {
+  archiveCallRecording,
+  archiveCallTranscript,
+  archiveExportArtifact,
+  buildConfirmationWavBuffer,
+  createSignedExportDownloadUrl,
+  createSignedMediaUrl,
+  getMediaStorageStatus,
+  readEncryptedMediaObject,
+  verifySignedExportToken,
+  verifySignedMediaToken,
+} from '../lib/media-storage.ts';
 import { getQueueRuntimeInfo } from '../lib/queue.ts';
+import {
+  buildCallSummary,
+  buildTenantDashboardData,
+  executeCustomReportQuery,
+  getDateKeyInTimezone,
+  getReportSchemaColumns,
+  getTenantThemeColors,
+} from '../lib/reporting.ts';
+import { collectTenantExportRows, processExportJobInBackground } from '../lib/export-worker.ts';
 import {
   buildOtpAuthUri,
   decryptField,
@@ -82,11 +116,14 @@ import {
   generateBrandedLeadsCsvString,
   generateBrandedLeadsExcelBuffer,
   generateBrandedPdfBuffer,
+  generateStreamedBrandedExcelBuffer,
+  resolveExportColumns,
 } from '../lib/exports.ts';
 import {
   enqueueLeadImportJob,
   inspectLeadFile,
   validateAndCoerceCustomField,
+  validateLeadUploadPayload,
   waitForImportJob,
 } from '../lib/lead-import.ts';
 import {
@@ -103,15 +140,31 @@ export const apiRouter = Router();
 
 const authRateLimit = createRateLimiter({
   windowMs: 60_000,
-  maxRequests: 25,
+  maxRequests: Math.max(5, Number(process.env.AUTH_RATE_LIMIT_MAX || 25)),
   keyPrefix: 'auth',
 });
 
 const resolveRateLimit = createRateLimiter({
   windowMs: 60_000,
-  maxRequests: 60,
+  maxRequests: Math.max(10, Number(process.env.RESOLVE_RATE_LIMIT_MAX || 60)),
   keyPrefix: 'resolve',
 });
+
+const importRateLimit = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: Math.max(5, Number(process.env.IMPORT_RATE_LIMIT_MAX || 30)),
+  keyPrefix: 'lead_import',
+});
+
+function isSafeThemeAssetUrl(url: string): boolean {
+  const trimmed = (url || '').trim();
+  if (!trimmed) return true;
+  if (/^https?:\/\//i.test(trimmed)) return true;
+  if (/^data:image\/(?:png|jpeg|jpg|webp|x-icon|vnd\.microsoft\.icon);base64,/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
 
 function isPlatformHost(hostname: string): boolean {
   const h = hostname.toLowerCase();
@@ -841,63 +894,31 @@ apiRouter.post('/auth/sign-out-everywhere', requireAuth, async (req: AuthedReque
 });
 
 // ---------------------------------------------------------------------------
-// 2. Dashboard Overview (Excludes Web Test Calls)
+// 2. Dashboard Overview (Phase 6 Filterable Analytics, Excludes Web Test Calls)
 // ---------------------------------------------------------------------------
 apiRouter.get('/dashboard', requireAuth, requireTenantPermission('view_reports'), async (req: AuthedRequest, res) => {
   const tenantId = req.auth!.effectiveTenantId;
-  const rows = await db
-    .select()
-    .from(callLogs)
-    .where(and(eq(callLogs.tenantId, tenantId), eq(callLogs.isTestCall, false)))
-    .orderBy(desc(callLogs.startedAt))
-    .limit(500);
+  const campaignId = req.query.campaignId ? Number(req.query.campaignId) : undefined;
+  const dateFrom = typeof req.query.dateFrom === 'string' && req.query.dateFrom ? req.query.dateFrom : undefined;
+  const dateTo = typeof req.query.dateTo === 'string' && req.query.dateTo ? req.query.dateTo : undefined;
+  const disposition =
+    typeof req.query.disposition === 'string' && req.query.disposition ? req.query.disposition : undefined;
+  const includeTests = req.query.includeTests === 'true';
 
-  const tenantCampaigns = await db
-    .select()
-    .from(campaigns)
-    .where(eq(campaigns.tenantId, tenantId));
-
-  const totalCalls = rows.length;
-  const connectedCalls = rows.filter((r) => r.status === 'completed').length;
-  const totalSec = rows.reduce((a, b) => a + b.durationSec, 0);
-  const avgDurationSec = totalCalls > 0 ? Math.round(totalSec / totalCalls) : 0;
-  const totalChargeInr = rows.reduce((a, b) => a + Number(b.tenantChargeInr || 0), 0);
-  const totalGstInr = rows.reduce((a, b) => a + Number(b.gstInr || 0), 0);
-
-  const dispositionMap = new Map<string, number>();
-  for (const r of rows) {
-    dispositionMap.set(r.disposition, (dispositionMap.get(r.disposition) || 0) + 1);
-  }
-
-  const dispositionBreakdown = Array.from(dispositionMap.entries()).map(([name, count]) => ({
-    name,
-    count,
-  }));
-
-  res.json({
-    kpis: {
-      totalCalls,
-      connectedCalls,
-      connectRatePct: totalCalls > 0 ? Math.round((connectedCalls / totalCalls) * 100) : 0,
-      avgDurationSec,
-      totalBillableSec: totalSec,
-      activeCampaigns: tenantCampaigns.filter((c) => c.status === 'running').length,
-      totalCampaigns: tenantCampaigns.length,
-      totalChargeInr: req.auth!.tenant.showUsageToTenant ? totalChargeInr : null,
-      totalGstInr: req.auth!.tenant.showUsageToTenant ? totalGstInr : null,
+  const data = await buildTenantDashboardData({
+    tenantId,
+    timezone: req.auth!.tenant.timezone || 'Asia/Kolkata',
+    showUsageToTenant: req.auth!.tenant.showUsageToTenant,
+    filters: {
+      dateFrom,
+      dateTo,
+      campaignId: Number.isFinite(campaignId) && (campaignId || 0) > 0 ? campaignId : undefined,
+      disposition,
+      includeTests,
     },
-    dispositionBreakdown,
-    recentCalls: rows.slice(0, 8).map((c) => ({
-      id: c.id,
-      leadName: c.leadName,
-      phoneDisplay: c.phoneMasked,
-      direction: c.direction,
-      status: c.status,
-      disposition: c.disposition,
-      durationSec: c.durationSec,
-      startedAt: c.startedAt,
-    })),
   });
+
+  res.json(data);
 });
 
 // ---------------------------------------------------------------------------
@@ -1325,14 +1346,25 @@ apiRouter.get('/leads/overview', requireAuth, requireTenantPermission('view_repo
   });
 });
 
-apiRouter.post('/leads/import/inspect', requireAuth, requireTenantPermission('upload_leads'), async (req: AuthedRequest, res) => {
+apiRouter.post('/leads/import/inspect', importRateLimit, requireAuth, requireTenantPermission('upload_leads'), async (req: AuthedRequest, res) => {
   const schema = z.object({
     filename: z.string().min(1).max(160),
+    mimeType: z.string().max(120).optional(),
     csvText: z.string().max(40_000_000).optional(),
     fileBase64: z.string().max(42_000_000).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+
+  const uploadCheck = validateLeadUploadPayload({
+    filename: parsed.data.filename,
+    mimeType: parsed.data.mimeType,
+    csvText: parsed.data.csvText,
+    fileBase64: parsed.data.fileBase64,
+  });
+  if (!uploadCheck.ok) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', uploadCheck.reason));
+  }
 
   const inspected = await inspectLeadFile({
     tenantId: req.auth!.effectiveTenantId,
@@ -1350,11 +1382,12 @@ apiRouter.post('/leads/import/inspect', requireAuth, requireTenantPermission('up
   res.json(inspected);
 });
 
-apiRouter.post('/leads/import', requireAuth, requireTenantPermission('upload_leads'), async (req: AuthedRequest, res) => {
+apiRouter.post('/leads/import', importRateLimit, requireAuth, requireTenantPermission('upload_leads'), async (req: AuthedRequest, res) => {
   const schema = z.object({
     listId: z.number().int().positive().optional(),
     listName: z.string().min(2).max(120),
     filename: z.string().min(1).max(160).default('leads_upload.csv'),
+    mimeType: z.string().max(120).optional(),
     defaultCountryCode: z.string().regex(/^\+\d{1,4}$/).default('+91'),
     columnMapping: z.record(z.string(), z.string()).optional(),
     csvText: z.string().max(40_000_000).optional(),
@@ -1377,6 +1410,18 @@ apiRouter.post('/leads/import', requireAuth, requireTenantPermission('upload_lea
   const parsed = schema.safeParse(req.body);
   if (!parsed.success || (!parsed.data.rows && !parsed.data.csvText && !parsed.data.fileBase64)) {
     return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', 'Provide rows, CSV text, or an Excel/CSV file.'));
+  }
+
+  if (parsed.data.csvText || parsed.data.fileBase64 || parsed.data.mimeType) {
+    const uploadCheck = validateLeadUploadPayload({
+      filename: parsed.data.filename,
+      mimeType: parsed.data.mimeType,
+      csvText: parsed.data.csvText,
+      fileBase64: parsed.data.fileBase64,
+    });
+    if (!uploadCheck.ok) {
+      return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', uploadCheck.reason));
+    }
   }
 
   const tenantId = req.auth!.effectiveTenantId;
@@ -2968,7 +3013,7 @@ apiRouter.patch('/followups/messages/:id/status', requireAuth, requireTenantPerm
 });
 
 // ---------------------------------------------------------------------------
-// 8. Call Details, Masked PII, Transcripts & Manual Disposition Override
+// 8. Call Details, Search/Pagination, Masked PII, Transcripts & Manual Override
 // ---------------------------------------------------------------------------
 apiRouter.get('/calls', requireAuth, requireTenantPermission('view_reports'), async (req: AuthedRequest, res) => {
   const tenantId = req.auth!.effectiveTenantId;
@@ -2989,30 +3034,54 @@ apiRouter.get('/calls', requireAuth, requireTenantPermission('view_reports'), as
     });
   }
   const includeTests = req.query.includeTests === 'true';
+  const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+  const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+  const dispositionFilter = typeof req.query.disposition === 'string' ? req.query.disposition.trim() : '';
+  const directionFilter = typeof req.query.direction === 'string' ? req.query.direction.trim() : '';
+  const campaignFilter = req.query.campaignId ? Number(req.query.campaignId) : 0;
+  const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : '';
+  const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : '';
 
-  const rows = await db
-    .select()
-    .from(callLogs)
-    .where(
-      includeTests
-        ? eq(callLogs.tenantId, tenantId)
-        : and(eq(callLogs.tenantId, tenantId), eq(callLogs.isTestCall, false))
-    )
-    .orderBy(desc(callLogs.startedAt))
-    .limit(200);
+  const page = Math.max(1, Number(req.query.page) || 1);
+  const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize) || 25));
 
-  const tenantAgents = await db.select().from(agents).where(eq(agents.tenantId, tenantId));
+  const conds = [eq(callLogs.tenantId, tenantId)];
+  if (!includeTests) conds.push(eq(callLogs.isTestCall, false));
+  if (statusFilter) conds.push(eq(callLogs.status, statusFilter));
+  if (dispositionFilter) conds.push(eq(callLogs.disposition, dispositionFilter));
+  if (directionFilter) conds.push(eq(callLogs.direction, directionFilter));
+  if (campaignFilter > 0) conds.push(eq(callLogs.campaignId, campaignFilter));
+  if (dateFrom) {
+    const df = new Date(`${dateFrom}T00:00:00.000+05:30`);
+    if (!Number.isNaN(df.getTime())) conds.push(gte(callLogs.startedAt, df));
+  }
+  if (dateTo) {
+    const dt = new Date(`${dateTo}T23:59:59.999+05:30`);
+    if (!Number.isNaN(dt.getTime())) conds.push(lte(callLogs.startedAt, dt));
+  }
+
+  const [rows, tenantAgents, tenantCampaigns] = await Promise.all([
+    db.select().from(callLogs).where(and(...conds)).orderBy(desc(callLogs.startedAt)).limit(2000),
+    db.select().from(agents).where(eq(agents.tenantId, tenantId)),
+    db.select().from(campaigns).where(eq(campaigns.tenantId, tenantId)),
+  ]);
+
   const agentMap = new Map(tenantAgents.map((a) => [a.id, a.name]));
+  const campMap = new Map(tenantCampaigns.map((c) => [c.id, c.name]));
 
-  res.json({
-    calls: rows.map((c) => ({
+  const mapped = rows.map((c) => {
+    const phoneDisplay = unmask ? decryptField(c.phoneE164Enc) : c.phoneMasked;
+    const agentName = agentMap.get(c.agentId) || 'Voice Agent';
+    const campaignName = c.campaignId ? campMap.get(c.campaignId) || `Campaign #${c.campaignId}` : 'Inbound / Direct';
+    return {
       id: c.id,
       campaignId: c.campaignId,
+      campaignName,
       agentId: c.agentId,
-      agentName: agentMap.get(c.agentId) || 'Voice Agent',
+      agentName,
       direction: c.direction,
       leadName: c.leadName,
-      phoneDisplay: unmask ? decryptField(c.phoneE164Enc) : c.phoneMasked,
+      phoneDisplay,
       status: c.status,
       disposition: c.disposition,
       providerDisposition: c.providerDisposition,
@@ -3020,12 +3089,53 @@ apiRouter.get('/calls', requireAuth, requireTenantPermission('view_reports'), as
       manualOverride: c.manualOverride,
       durationSec: c.durationSec,
       billableSec: c.billableSec,
+      extractedVarsJson: c.extractedVarsJson,
+      summary: buildCallSummary({
+        leadName: c.leadName,
+        direction: c.direction,
+        status: c.status,
+        disposition: c.disposition,
+        dispositionReason: c.dispositionReason,
+        durationSec: c.durationSec,
+        extractedVars: c.extractedVarsJson || {},
+      }),
       isTestCall: c.isTestCall,
       tenantChargeInr: req.auth!.tenant.showUsageToTenant ? c.tenantChargeInr : null,
       gstInr: req.auth!.tenant.showUsageToTenant ? c.gstInr : null,
       startedAt: c.startedAt,
       endedAt: c.endedAt,
-    })),
+    };
+  });
+
+  const filtered = q
+    ? mapped.filter(
+        (c) =>
+          `fc-${c.id}`.includes(q) ||
+          String(c.id).includes(q) ||
+          c.leadName.toLowerCase().includes(q) ||
+          c.phoneDisplay.toLowerCase().includes(q) ||
+          c.agentName.toLowerCase().includes(q) ||
+          c.campaignName.toLowerCase().includes(q) ||
+          c.disposition.toLowerCase().includes(q)
+      )
+    : mapped;
+
+  const total = filtered.length;
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const start = (safePage - 1) * pageSize;
+  const paginated = filtered.slice(start, start + pageSize);
+
+  res.json({
+    calls: paginated,
+    total,
+    page: safePage,
+    pageSize,
+    totalPages,
+    filterOptions: {
+      campaigns: tenantCampaigns.map((c) => ({ id: c.id, name: c.name })),
+      dispositions: Array.from(new Set(mapped.map((m) => m.disposition))).filter(Boolean),
+    },
   });
 });
 
@@ -3044,18 +3154,47 @@ apiRouter.get('/calls/:id', requireAuth, requireTenantPermission('view_reports')
   const canTranscript = req.auth!.effectivePermissions.read_transcripts;
   const canRecording = req.auth!.effectivePermissions.listen_recordings;
 
-  let transcript: unknown[] = [];
-  if (canTranscript && call.transcriptEnc) {
+  let decodedTranscript: Array<{ speaker: string; text: string; atSec: number }> = [];
+  if (call.transcriptEnc) {
     try {
-      transcript = JSON.parse(decryptField(call.transcriptEnc) || '[]');
+      decodedTranscript = JSON.parse(decryptField(call.transcriptEnc) || '[]');
     } catch {
-      transcript = [];
+      decodedTranscript = [];
     }
   }
+
+  let campaignName = 'Inbound / Direct';
+  if (call.campaignId) {
+    const [camp] = await db
+      .select({ name: campaigns.name })
+      .from(campaigns)
+      .where(and(eq(campaigns.id, call.campaignId), eq(campaigns.tenantId, tenantId)))
+      .limit(1);
+    if (camp) campaignName = camp.name;
+  }
+  const [ag] = await db
+    .select({ name: agents.name })
+    .from(agents)
+    .where(and(eq(agents.id, call.agentId), eq(agents.tenantId, tenantId)))
+    .limit(1);
+
+  const summary = buildCallSummary({
+    leadName: call.leadName,
+    direction: call.direction,
+    status: call.status,
+    disposition: call.disposition,
+    dispositionReason: call.dispositionReason,
+    durationSec: call.durationSec,
+    extractedVars: call.extractedVarsJson || {},
+    transcript: canTranscript ? decodedTranscript : null,
+  });
 
   res.json({
     call: {
       id: call.id,
+      campaignId: call.campaignId,
+      campaignName,
+      agentName: ag?.name || 'Voice Agent',
       direction: call.direction,
       leadName: call.leadName,
       phoneDisplay: canUnmask ? decryptField(call.phoneE164Enc) : call.phoneMasked,
@@ -3064,13 +3203,15 @@ apiRouter.get('/calls/:id', requireAuth, requireTenantPermission('view_reports')
       disposition: call.disposition,
       providerDisposition: call.providerDisposition,
       dispositionReason: call.dispositionReason,
+      summary,
       manualOverride: call.manualOverride,
       durationSec: call.durationSec,
       billableSec: call.billableSec,
       extractedVarsJson: call.extractedVarsJson,
-      transcript: canTranscript ? transcript : null,
+      transcript: canTranscript ? decodedTranscript : null,
       hasRecordingAccess: canRecording,
-      recordingAvailable: Boolean(call.recordingAudioBase64),
+      recordingAvailable: Boolean(call.recordingAudioBase64 || call.recordingStorageKey || call.status === 'completed'),
+      hasEncryptedArchive: Boolean(call.recordingStorageKey || call.transcriptStorageKey),
       startedAt: call.startedAt,
       tenantChargeInr: req.auth!.tenant.showUsageToTenant ? call.tenantChargeInr : null,
       gstInr: req.auth!.tenant.showUsageToTenant ? call.gstInr : null,
@@ -3101,39 +3242,211 @@ apiRouter.get('/calls/:id/recording', requireAuth, requireTenantPermission('list
     resourceId: call.id,
   });
 
-  if (call.recordingAudioBase64) {
-    const buf = Buffer.from(call.recordingAudioBase64, 'base64');
-    res.setHeader('Content-Type', call.recordingMime || 'audio/wav');
-    res.setHeader('Cache-Control', 'private, max-age=120');
-    return res.send(buf);
+  if (call.recordingStorageKey) {
+    const stored = await readEncryptedMediaObject(call.recordingStorageKey);
+    if (stored) {
+      res.setHeader('Content-Type', stored.mimeType || call.recordingMime || 'audio/wav');
+      res.setHeader('Cache-Control', 'private, no-store');
+      return res.send(stored.buffer);
+    }
   }
 
-  // Synthesize a brief valid 16kHz mono PCM WAV confirmation tone when no binary blob is attached
-  const sampleRate = 16000;
-  const durationSec = 1.2;
-  const numSamples = Math.floor(sampleRate * durationSec);
-  const dataBytes = numSamples * 2;
-  const wav = Buffer.alloc(44 + dataBytes);
-  wav.write('RIFF', 0);
-  wav.writeUInt32LE(36 + dataBytes, 4);
-  wav.write('WAVE', 8);
-  wav.write('fmt ', 12);
-  wav.writeUInt32LE(16, 16);
-  wav.writeUInt16LE(1, 20);
-  wav.writeUInt16LE(1, 22);
-  wav.writeUInt32LE(sampleRate, 24);
-  wav.writeUInt32LE(sampleRate * 2, 28);
-  wav.writeUInt16LE(2, 32);
-  wav.writeUInt16LE(16, 34);
-  wav.write('data', 36);
-  wav.writeUInt32LE(dataBytes, 40);
-  for (let i = 0; i < numSamples; i++) {
-    const amp = Math.sin((2 * Math.PI * 440 * i) / sampleRate) * 0.12 * 32767;
-    wav.writeInt16LE(Math.round(amp), 44 + i * 2);
+  const audioBuffer = call.recordingAudioBase64
+    ? Buffer.from(call.recordingAudioBase64, 'base64')
+    : buildConfirmationWavBuffer(440, 1.2);
+
+  try {
+    const archived = await archiveCallRecording({
+      tenantId,
+      callId: call.id,
+      audioBuffer,
+      mimeType: call.recordingMime || 'audio/wav',
+    });
+    await db
+      .update(callLogs)
+      .set({ recordingStorageKey: archived.storageKey })
+      .where(eq(callLogs.id, call.id));
+  } catch {
+    // Non-blocking fallback
   }
-  res.setHeader('Content-Type', 'audio/wav');
+
+  res.setHeader('Content-Type', call.recordingMime || 'audio/wav');
   res.setHeader('Cache-Control', 'private, max-age=120');
-  return res.send(wav);
+  return res.send(audioBuffer);
+});
+
+apiRouter.get('/calls/:id/recording-url', requireAuth, requireTenantPermission('listen_recordings'), async (req: AuthedRequest, res) => {
+  const tenantId = req.auth!.effectiveTenantId;
+  const callId = Number(req.params.id);
+  const [call] = await db
+    .select()
+    .from(callLogs)
+    .where(and(eq(callLogs.id, callId), eq(callLogs.tenantId, tenantId)))
+    .limit(1);
+
+  if (!call) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const cutoff = new Date(Date.now() - req.auth!.tenant.retentionDays * 86400_000);
+  if (call.createdAt < cutoff) {
+    return res.status(410).json(toWhiteLabelError('FC_MEDIA_UNAVAILABLE'));
+  }
+
+  let storageKey = call.recordingStorageKey || '';
+  if (!storageKey) {
+    const audioBuffer = call.recordingAudioBase64
+      ? Buffer.from(call.recordingAudioBase64, 'base64')
+      : buildConfirmationWavBuffer(440, 1.2);
+    const archived = await archiveCallRecording({
+      tenantId,
+      callId: call.id,
+      audioBuffer,
+      mimeType: call.recordingMime || 'audio/wav',
+    });
+    storageKey = archived.storageKey;
+    await db.update(callLogs).set({ recordingStorageKey: storageKey }).where(eq(callLogs.id, call.id));
+  }
+
+  const ttlSeconds = Math.min(300, Math.max(30, Number(req.query.ttl) || 120));
+  const signed = createSignedMediaUrl({
+    tenantId,
+    callId: call.id,
+    kind: 'recording',
+    storageKey,
+    issuedToUserId: req.auth!.user.id,
+    ttlSeconds,
+  });
+
+  await auditFromRequest(req, {
+    tenantId,
+    action: 'CALL_RECORDING_SIGNED_URL_ISSUED',
+    resourceType: 'call_log',
+    resourceId: call.id,
+    metadata: { ttlSeconds: signed.ttlSeconds, expiresAt: signed.expiresAt },
+  });
+
+  res.json({
+    url: signed.url,
+    expiresAt: signed.expiresAt,
+    ttlSeconds: signed.ttlSeconds,
+    mimeType: call.recordingMime || 'audio/wav',
+  });
+});
+
+apiRouter.get('/calls/:id/transcript-url', requireAuth, requireTenantPermission('read_transcripts'), async (req: AuthedRequest, res) => {
+  const tenantId = req.auth!.effectiveTenantId;
+  const callId = Number(req.params.id);
+  const [call] = await db
+    .select()
+    .from(callLogs)
+    .where(and(eq(callLogs.id, callId), eq(callLogs.tenantId, tenantId)))
+    .limit(1);
+
+  if (!call) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const cutoff = new Date(Date.now() - req.auth!.tenant.retentionDays * 86400_000);
+  if (call.createdAt < cutoff) {
+    return res.status(410).json(toWhiteLabelError('FC_MEDIA_UNAVAILABLE'));
+  }
+
+  let storageKey = call.transcriptStorageKey || '';
+  if (!storageKey) {
+    let parsedTranscript: Array<{ speaker: string; text: string; atSec: number }> = [];
+    if (call.transcriptEnc) {
+      try {
+        parsedTranscript = JSON.parse(decryptField(call.transcriptEnc) || '[]');
+      } catch {
+        parsedTranscript = [];
+      }
+    }
+    const archived = await archiveCallTranscript({
+      tenantId,
+      callId: call.id,
+      transcript: parsedTranscript,
+    });
+    storageKey = archived.storageKey;
+    await db.update(callLogs).set({ transcriptStorageKey: storageKey }).where(eq(callLogs.id, call.id));
+  }
+
+  const ttlSeconds = Math.min(300, Math.max(30, Number(req.query.ttl) || 120));
+  const signed = createSignedMediaUrl({
+    tenantId,
+    callId: call.id,
+    kind: 'transcript',
+    storageKey,
+    issuedToUserId: req.auth!.user.id,
+    ttlSeconds,
+  });
+
+  await auditFromRequest(req, {
+    tenantId,
+    action: 'CALL_TRANSCRIPT_SIGNED_URL_ISSUED',
+    resourceType: 'call_log',
+    resourceId: call.id,
+    metadata: { ttlSeconds: signed.ttlSeconds, expiresAt: signed.expiresAt },
+  });
+
+  res.json({
+    url: signed.url,
+    expiresAt: signed.expiresAt,
+    ttlSeconds: signed.ttlSeconds,
+    mimeType: 'application/json',
+  });
+});
+
+apiRouter.get('/media/signed/:token', async (req, res) => {
+  const payload = verifySignedMediaToken(req.params.token);
+  if (!payload) {
+    return res
+      .status(403)
+      .json(toWhiteLabelError('FC_FORBIDDEN', 'Signed media link has expired or failed verification.'));
+  }
+
+  const [tenant] = await db.select().from(tenants).where(eq(tenants.id, payload.tenantId)).limit(1);
+  if (!tenant || tenant.status !== 'active') {
+    return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+  }
+
+  const [call] = await db
+    .select()
+    .from(callLogs)
+    .where(and(eq(callLogs.id, payload.callId), eq(callLogs.tenantId, payload.tenantId)))
+    .limit(1);
+
+  if (!call) {
+    return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+  }
+
+  const cutoff = new Date(Date.now() - tenant.retentionDays * 86400_000);
+  if (call.createdAt < cutoff) {
+    return res.status(410).json(toWhiteLabelError('FC_MEDIA_UNAVAILABLE'));
+  }
+
+  const expectedKey = payload.kind === 'recording' ? call.recordingStorageKey : call.transcriptStorageKey;
+  if (!expectedKey || expectedKey !== payload.storageKey) {
+    return res.status(403).json(toWhiteLabelError('FC_FORBIDDEN', 'Signed media object key mismatch.'));
+  }
+
+  const media = await readEncryptedMediaObject(payload.storageKey);
+  if (!media) {
+    return res.status(404).json(toWhiteLabelError('FC_MEDIA_UNAVAILABLE'));
+  }
+
+  await recordAuditLog({
+    actorUserId: payload.issuedToUserId,
+    tenantId: payload.tenantId,
+    action: 'CALL_SIGNED_MEDIA_STREAMED',
+    resourceType: 'call_log',
+    resourceId: call.id,
+    metadata: { kind: payload.kind, driver: media.driver },
+  });
+
+  res.setHeader('Content-Type', media.mimeType);
+  res.setHeader('Cache-Control', 'private, no-store');
+  if (payload.kind === 'transcript') {
+    const cleanJsonText = sanitizeStringForWhiteLabel(media.buffer.toString('utf8'));
+    return res.send(Buffer.from(cleanJsonText, 'utf8'));
+  }
+  return res.send(media.buffer);
 });
 
 apiRouter.patch('/calls/:id/disposition', requireAuth, requireTenantPermission('edit_leads'), async (req: AuthedRequest, res) => {
@@ -3210,7 +3523,7 @@ apiRouter.patch('/calls/:id/disposition', requireAuth, requireTenantPermission('
 });
 
 // ---------------------------------------------------------------------------
-// 9. Billing, Reports & Branded Exports (XLSX 2-sheet / CSV / PDF)
+// 9. Billing, Custom Report Builder, Scheduled Delivery & Streamed Branded Exports
 // ---------------------------------------------------------------------------
 apiRouter.get('/billing', requireAuth, requireTenantPermission('view_billing'), async (req: AuthedRequest, res) => {
   const tenantId = req.auth!.effectiveTenantId;
@@ -3222,91 +3535,321 @@ apiRouter.get('/billing', requireAuth, requireTenantPermission('view_billing'), 
     return res.status(403).json(toWhiteLabelError('FC_FORBIDDEN', 'Usage billing is managed by your account administrator.'));
   }
 
-  const rows = await db
-    .select()
-    .from(callLogs)
-    .where(and(eq(callLogs.tenantId, tenantId), eq(callLogs.isTestCall, false)));
-
-  const msgRows = await db
-    .select()
-    .from(followupMessages)
-    .where(eq(followupMessages.tenantId, tenantId));
-
-  const totalSec = rows.reduce((a, b) => a + b.billableSec, 0);
-  const telephonyInr = rows.reduce((a, b) => a + Number(b.tenantChargeInr || 0), 0);
-  const gstInr = rows.reduce((a, b) => a + Number(b.gstInr || 0), 0);
-  const messagingInr = msgRows.reduce((a, b) => a + Number(b.costInr || 0), 0);
-  const internalCostInr = rows.reduce((a, b) => a + Number(b.internalCostInr || 0), 0);
-  const marginInr = rows.reduce((a, b) => a + Number(b.marginInr || 0), 0);
-
-  res.json({
-    ratePerMinuteInr: Number(tenant.ratePerMinuteInr),
-    ratePerSecondInr: Number(tenant.ratePerMinuteInr) / 60,
-    gstPercent: Number(tenant.gstPercent),
-    totalCalls: rows.length,
-    totalBillableSec: totalSec,
-    telephonyChargeInr: telephonyInr,
-    gstInr,
-    messagingChargeInr: messagingInr,
-    totalPayableInr: telephonyInr + gstInr + messagingInr,
-    // Internal margin strictly visible to Super/Platform Admin only
-    ...(isAdmin
-      ? {
-          internalCostPerMinuteInr: Number(tenant.internalCostPerMinuteInr),
-          internalCostInr,
-          marginInr,
-        }
-      : {}),
+  const summary = await getTenantBillingAndStatements({
+    tenantId,
+    includeAdminMargin: isAdmin,
   });
+
+  res.json(summary);
 });
 
 apiRouter.get('/reports', requireAuth, requireTenantPermission('view_reports'), async (req: AuthedRequest, res) => {
   const tenantId = req.auth!.effectiveTenantId;
-  const saved = await db
-    .select()
-    .from(savedReports)
-    .where(eq(savedReports.tenantId, tenantId))
-    .orderBy(desc(savedReports.createdAt));
+  const currentUserId = req.auth!.user.id;
+  const isAdminOrTenantOwner =
+    req.auth!.user.systemRole === 'SUPER_ADMIN' ||
+    req.auth!.user.systemRole === 'PLATFORM_ADMIN' ||
+    req.auth!.user.systemRole === 'TENANT_ADMIN';
 
-  const exports = await db
-    .select()
-    .from(exportJobs)
-    .where(eq(exportJobs.tenantId, tenantId))
-    .orderBy(desc(exportJobs.createdAt))
-    .limit(20);
+  const [allSaved, exportsList, schemaColumns, tenantCampaigns, tenantAgents, deliveries] = await Promise.all([
+    db.select().from(savedReports).where(eq(savedReports.tenantId, tenantId)).orderBy(desc(savedReports.createdAt)),
+    db.select().from(exportJobs).where(eq(exportJobs.tenantId, tenantId)).orderBy(desc(exportJobs.createdAt)).limit(30),
+    getReportSchemaColumns(tenantId),
+    db.select({ id: campaigns.id, name: campaigns.name }).from(campaigns).where(eq(campaigns.tenantId, tenantId)),
+    db.select({ id: agents.id, name: agents.name }).from(agents).where(eq(agents.tenantId, tenantId)),
+    db
+      .select()
+      .from(reportDeliveries)
+      .where(eq(reportDeliveries.tenantId, tenantId))
+      .orderBy(desc(reportDeliveries.deliveredAt))
+      .limit(20),
+  ]);
 
-  res.json({ savedReports: saved, exportJobs: exports });
+  const visibleReports = allSaved.filter((r) => {
+    if (isAdminOrTenantOwner) return true;
+    if (r.createdByUserId === currentUserId) return true;
+    const sharedIds = Array.isArray(r.sharedUserIdsJson) ? r.sharedUserIdsJson : [];
+    return sharedIds.includes(currentUserId);
+  });
+
+  const canDownload = req.auth!.effectivePermissions.download_reports;
+  const enrichedExports = exportsList.map((job) => {
+    let downloadUrl: string | null = null;
+    if (canDownload && job.status === 'completed' && job.storageKey && job.expiresAt > new Date()) {
+      downloadUrl = createSignedExportDownloadUrl({
+        tenantId,
+        exportJobId: job.id,
+        storageKey: job.storageKey,
+        filename: job.filename,
+        issuedToUserId: currentUserId,
+      }).url;
+    }
+    return {
+      ...job,
+      downloadUrl,
+    };
+  });
+
+  res.json({
+    savedReports: visibleReports,
+    exportJobs: enrichedExports,
+    deliveries,
+    schemaColumns,
+    filterOptions: {
+      campaigns: tenantCampaigns,
+      agents: tenantAgents,
+    },
+  });
+});
+
+apiRouter.get('/reports/share-targets', requireAuth, requireTenantPermission('view_reports'), async (req: AuthedRequest, res) => {
+  const tenantId = req.auth!.effectiveTenantId;
+  const members = await db
+    .select({
+      id: users.id,
+      name: users.name,
+      email: users.email,
+      presetRole: users.presetRole,
+      systemRole: users.systemRole,
+      status: users.status,
+    })
+    .from(users)
+    .where(eq(users.tenantId, tenantId));
+
+  res.json({
+    users: members.filter((m) => m.status === 'active' || m.status === 'invited'),
+  });
+});
+
+const reportConfigSchema = z.object({
+  columns: z.array(z.string()).default([]),
+  filters: z
+    .object({
+      dateFrom: z.string().optional(),
+      dateTo: z.string().optional(),
+      campaignId: z.number().int().positive().nullable().optional(),
+      agentId: z.number().int().positive().nullable().optional(),
+      disposition: z.string().optional(),
+      status: z.string().optional(),
+      direction: z.string().optional(),
+    })
+    .default({}),
+  groupBy: z.enum(['none', 'day', 'campaign', 'agent', 'disposition', 'hour']).default('none'),
+  sortBy: z.string().default('started_at'),
+  sortDir: z.enum(['asc', 'desc']).default('desc'),
+});
+
+apiRouter.post('/reports/run', requireAuth, requireTenantPermission('view_reports'), async (req: AuthedRequest, res) => {
+  const parsed = reportConfigSchema.safeParse(req.body || {});
+  if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+
+  const result = await executeCustomReportQuery({
+    tenantId: req.auth!.effectiveTenantId,
+    timezone: req.auth!.tenant.timezone || 'Asia/Kolkata',
+    showUsageToTenant: req.auth!.tenant.showUsageToTenant,
+    canUnmask: req.auth!.effectivePermissions.view_unmasked_phone && req.query.unmask === 'true',
+    config: parsed.data,
+  });
+
+  res.json(result);
 });
 
 apiRouter.post('/reports/save', requireAuth, requireTenantPermission('download_reports'), async (req: AuthedRequest, res) => {
   const schema = z.object({
-    name: z.string().min(2).max(100),
+    name: z.string().min(2).max(120),
+    description: z.string().max(300).default(''),
     scheduleFrequency: z.enum(['manual', 'daily', 'weekly', 'monthly']).default('manual'),
     recipientEmails: z.array(z.string().email()).default([]),
-    config: z.record(z.string(), z.unknown()).default({}),
+    sharedUserIds: z.array(z.number().int().positive()).default([]),
+    config: reportConfigSchema.partial().default({}),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
 
+  const tenantId = req.auth!.effectiveTenantId;
+  // Verify sharedUserIds belong strictly to the same tenant
+  let verifiedSharedIds: number[] = [];
+  if (parsed.data.sharedUserIds.length > 0) {
+    const validUsers = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.tenantId, tenantId), inArray(users.id, parsed.data.sharedUserIds)));
+    verifiedSharedIds = validUsers.map((u) => u.id);
+  }
+
   const [created] = await db
     .insert(savedReports)
     .values({
-      tenantId: req.auth!.effectiveTenantId,
+      tenantId,
       name: parsed.data.name,
+      description: parsed.data.description,
       scheduleFrequency: parsed.data.scheduleFrequency,
       recipientEmailsJson: parsed.data.recipientEmails,
-      configJson: parsed.data.config,
+      sharedUserIdsJson: verifiedSharedIds,
+      configJson: parsed.data.config as Record<string, unknown>,
       shareToken: crypto.randomBytes(12).toString('hex'),
+      nextRunAt: computeNextRunAt(parsed.data.scheduleFrequency),
       createdByUserId: req.auth!.user.id,
     })
     .returning();
 
+  await auditFromRequest(req, {
+    tenantId,
+    action: 'CUSTOM_REPORT_SAVED',
+    resourceType: 'saved_report',
+    resourceId: created.id,
+    after: {
+      name: created.name,
+      scheduleFrequency: created.scheduleFrequency,
+      sharedCount: verifiedSharedIds.length,
+    },
+  });
+
   res.status(201).json({ report: created });
+});
+
+apiRouter.patch('/reports/:id', requireAuth, requireTenantPermission('download_reports'), async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    name: z.string().min(2).max(120).optional(),
+    description: z.string().max(300).optional(),
+    scheduleFrequency: z.enum(['manual', 'daily', 'weekly', 'monthly']).optional(),
+    recipientEmails: z.array(z.string().email()).optional(),
+    sharedUserIds: z.array(z.number().int().positive()).optional(),
+    config: reportConfigSchema.partial().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+
+  const tenantId = req.auth!.effectiveTenantId;
+  const reportId = Number(req.params.id);
+  const [existing] = await db
+    .select()
+    .from(savedReports)
+    .where(and(eq(savedReports.id, reportId), eq(savedReports.tenantId, tenantId)))
+    .limit(1);
+  if (!existing) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  let verifiedSharedIds = existing.sharedUserIdsJson;
+  if (parsed.data.sharedUserIds) {
+    if (parsed.data.sharedUserIds.length === 0) {
+      verifiedSharedIds = [];
+    } else {
+      const validUsers = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(and(eq(users.tenantId, tenantId), inArray(users.id, parsed.data.sharedUserIds)));
+      verifiedSharedIds = validUsers.map((u) => u.id);
+    }
+  }
+
+  const nextFreq = parsed.data.scheduleFrequency ?? (existing.scheduleFrequency as 'manual' | 'daily' | 'weekly' | 'monthly');
+  const [updated] = await db
+    .update(savedReports)
+    .set({
+      ...(parsed.data.name ? { name: parsed.data.name } : {}),
+      ...(parsed.data.description !== undefined ? { description: parsed.data.description } : {}),
+      scheduleFrequency: nextFreq,
+      nextRunAt: computeNextRunAt(nextFreq),
+      ...(parsed.data.recipientEmails ? { recipientEmailsJson: parsed.data.recipientEmails } : {}),
+      sharedUserIdsJson: verifiedSharedIds,
+      ...(parsed.data.config ? { configJson: parsed.data.config as Record<string, unknown> } : {}),
+      updatedAt: new Date(),
+    })
+    .where(eq(savedReports.id, reportId))
+    .returning();
+
+  res.json({ report: updated });
+});
+
+apiRouter.delete('/reports/:id', requireAuth, requireTenantPermission('download_reports'), async (req: AuthedRequest, res) => {
+  const tenantId = req.auth!.effectiveTenantId;
+  const reportId = Number(req.params.id);
+  const deleted = await db
+    .delete(savedReports)
+    .where(and(eq(savedReports.id, reportId), eq(savedReports.tenantId, tenantId)))
+    .returning({ id: savedReports.id });
+  if (deleted.length === 0) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+  res.json({ deleted: true });
+});
+
+apiRouter.post('/reports/:id/deliver-now', requireAuth, requireTenantPermission('download_reports'), async (req: AuthedRequest, res) => {
+  const tenantId = req.auth!.effectiveTenantId;
+  const reportId = Number(req.params.id);
+  const [report] = await db
+    .select()
+    .from(savedReports)
+    .where(and(eq(savedReports.id, reportId), eq(savedReports.tenantId, tenantId)))
+    .limit(1);
+  if (!report) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const cfg = (report.configJson || {}) as Partial<{
+    columns: string[];
+    filters: Record<string, unknown>;
+    groupBy: 'none' | 'day' | 'campaign' | 'agent' | 'disposition' | 'hour';
+    sortBy: string;
+    sortDir: 'asc' | 'desc';
+  }>;
+
+  const result = await executeCustomReportQuery({
+    tenantId,
+    timezone: req.auth!.tenant.timezone || 'Asia/Kolkata',
+    showUsageToTenant: req.auth!.tenant.showUsageToTenant,
+    canUnmask: false,
+    config: cfg,
+  });
+
+  const recipients = Array.isArray(report.recipientEmailsJson) ? report.recipientEmailsJson : [];
+  const summaryText = `Report "${sanitizeStringForWhiteLabel(report.name)}" (${report.scheduleFrequency}) prepared ${result.totalRows} row(s) for ${recipients.length || 1} recipient(s).`;
+
+  const [delivery] = await db
+    .insert(reportDeliveries)
+    .values({
+      tenantId,
+      reportId: report.id,
+      frequency: report.scheduleFrequency,
+      recipientEmailsJson: recipients,
+      rowCount: result.totalRows,
+      status: 'delivered',
+      summaryText,
+    })
+    .returning();
+
+  await db
+    .update(savedReports)
+    .set({
+      lastDeliveredAt: new Date(),
+      nextRunAt: computeNextRunAt(report.scheduleFrequency as 'manual' | 'daily' | 'weekly' | 'monthly'),
+      updatedAt: new Date(),
+    })
+    .where(eq(savedReports.id, report.id));
+
+  await auditFromRequest(req, {
+    tenantId,
+    action: 'SCHEDULED_REPORT_DELIVERED',
+    resourceType: 'report_delivery',
+    resourceId: delivery.id,
+    after: { reportId: report.id, rowCount: result.totalRows, recipientsCount: recipients.length },
+  });
+
+  res.json({ delivery });
 });
 
 apiRouter.post('/reports/export', requireAuth, requireTenantPermission('download_reports'), async (req: AuthedRequest, res) => {
   const schema = z.object({
     format: z.enum(['xlsx', 'csv', 'pdf']),
+    mode: z.enum(['sync', 'async']).default('sync'),
+    filters: z
+      .object({
+        dateFrom: z.string().optional(),
+        dateTo: z.string().optional(),
+        campaignId: z.number().int().positive().nullable().optional(),
+        agentId: z.number().int().positive().nullable().optional(),
+        disposition: z.string().optional(),
+        status: z.string().optional(),
+        direction: z.string().optional(),
+      })
+      .optional(),
+    columns: z.array(z.string()).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
@@ -3314,43 +3857,80 @@ apiRouter.post('/reports/export', requireAuth, requireTenantPermission('download
   const tenantId = req.auth!.effectiveTenantId;
   const tenant = req.auth!.tenant;
   const canUnmask = req.auth!.effectivePermissions.view_unmasked_phone;
-
-  const calls = await db
-    .select()
-    .from(callLogs)
-    .where(and(eq(callLogs.tenantId, tenantId), eq(callLogs.isTestCall, false)))
-    .orderBy(desc(callLogs.startedAt))
-    .limit(10000);
-
-  const tenantAgents = await db.select().from(agents).where(eq(agents.tenantId, tenantId));
-  const agentMap = new Map(tenantAgents.map((a) => [a.id, a.name]));
-
-  const rows: ExportCallRow[] = calls.map((c) => ({
-    id: c.id,
-    startedAt: c.startedAt,
-    direction: c.direction,
-    leadName: c.leadName,
-    phoneDisplay: canUnmask ? decryptField(c.phoneE164Enc) : c.phoneMasked,
-    agentName: agentMap.get(c.agentId) || 'Voice Agent',
-    status: c.status,
-    disposition: c.disposition,
-    durationSec: c.durationSec,
-    tenantChargeInr: tenant.showUsageToTenant ? c.tenantChargeInr : '0.00',
-    gstInr: tenant.showUsageToTenant ? c.gstInr : '0.00',
-  }));
-
   const safeSlug = tenant.slug.replace(/[^a-z0-9-_]/gi, '_');
   const filename = `${safeSlug}_voice_report_${Date.now()}.${parsed.data.format}`;
 
-  await db.insert(exportJobs).values({
+  // Background queued mode for 1L+ row exports
+  if (parsed.data.mode === 'async') {
+    const [job] = await db
+      .insert(exportJobs)
+      .values({
+        tenantId,
+        format: parsed.data.format,
+        status: 'queued',
+        filename,
+        rowCount: 0,
+        totalRows: 0,
+        processedRows: 0,
+        filtersJson: (parsed.data.filters || {}) as Record<string, unknown>,
+        columnsJson: parsed.data.columns || [],
+        createdByUserId: req.auth!.user.id,
+        expiresAt: new Date(Date.now() + 48 * 3600_000),
+      })
+      .returning();
+
+    setImmediate(() => {
+      void processExportJobInBackground({
+        exportJobId: job.id,
+        tenantId,
+        format: parsed.data.format,
+        filename,
+        canUnmask,
+        filters: parsed.data.filters,
+        columns: parsed.data.columns,
+      });
+    });
+
+    await auditFromRequest(req, {
+      tenantId,
+      action: 'EXPORT_JOB_QUEUED',
+      resourceType: 'export_job',
+      resourceId: job.id,
+      after: { format: parsed.data.format, mode: 'async' },
+    });
+
+    return res.status(202).json({ job });
+  }
+
+  // Synchronous streamed download + archive artifact for re-download link
+  const theme = await getTenantThemeColors(tenantId);
+  const { rows, customFields } = await collectTenantExportRows({
     tenantId,
-    format: parsed.data.format,
-    status: 'completed',
-    filename,
-    rowCount: rows.length,
-    createdByUserId: req.auth!.user.id,
-    expiresAt: new Date(Date.now() + 48 * 3600_000),
+    canUnmask,
+    showUsageToTenant: tenant.showUsageToTenant,
+    filters: parsed.data.filters,
+    maxRows: 50_000,
   });
+
+  const cols = resolveExportColumns(parsed.data.columns, customFields);
+
+  const [job] = await db
+    .insert(exportJobs)
+    .values({
+      tenantId,
+      format: parsed.data.format,
+      status: 'completed',
+      filename,
+      rowCount: rows.length,
+      totalRows: rows.length,
+      processedRows: rows.length,
+      filtersJson: (parsed.data.filters || {}) as Record<string, unknown>,
+      columnsJson: cols.map((c) => c.key),
+      createdByUserId: req.auth!.user.id,
+      completedAt: new Date(),
+      expiresAt: new Date(Date.now() + 48 * 3600_000),
+    })
+    .returning();
 
   await auditFromRequest(req, {
     tenantId,
@@ -3361,34 +3941,126 @@ apiRouter.post('/reports/export', requireAuth, requireTenantPermission('download
     metadata: { format: parsed.data.format, rowCount: rows.length },
   });
 
+  let outBuffer: Buffer;
+  let mimeType = 'application/octet-stream';
+
   if (parsed.data.format === 'csv') {
-    const csv = generateBrandedCsvString({ timezone: tenant.timezone, rows });
-    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    return res.send(csv);
-  }
-  if (parsed.data.format === 'pdf') {
-    const pdfBuf = await generateBrandedPdfBuffer({
-      brandTitle: tenant.brandTitle,
+    const csv = generateBrandedCsvString({ timezone: tenant.timezone, rows, columns: cols });
+    outBuffer = Buffer.from(csv, 'utf8');
+    mimeType = 'text/csv; charset=utf-8';
+  } else if (parsed.data.format === 'pdf') {
+    outBuffer = await generateBrandedPdfBuffer({
+      brandTitle: tenant.brandTitle || theme.productName,
       timezone: tenant.timezone,
+      primaryColor: theme.primaryColor,
+      accentColor: theme.accentColor,
       rows,
     });
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    return res.send(pdfBuf);
+    mimeType = 'application/pdf';
+  } else {
+    outBuffer = await generateStreamedBrandedExcelBuffer({
+      brandTitle: tenant.brandTitle || theme.productName,
+      timezone: tenant.timezone,
+      primaryColor: theme.primaryColor,
+      accentColor: theme.accentColor,
+      rows,
+      columns: cols,
+    });
+    mimeType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
   }
 
-  const xlsxBuf = await generateBrandedExcelBuffer({
-    brandTitle: tenant.brandTitle,
-    timezone: tenant.timezone,
-    rows,
-  });
-  res.setHeader(
-    'Content-Type',
-    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-  );
+  try {
+    const archived = await archiveExportArtifact({
+      tenantId,
+      exportJobId: job.id,
+      filename,
+      buffer: outBuffer,
+      mimeType,
+    });
+    await db
+      .update(exportJobs)
+      .set({ storageKey: archived.storageKey })
+      .where(eq(exportJobs.id, job.id));
+  } catch {
+    // Non-blocking archival
+  }
+
+  res.setHeader('Content-Type', mimeType);
   res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-  return res.send(xlsxBuf);
+  return res.send(outBuffer);
+});
+
+apiRouter.get('/reports/exports/signed/:token', async (req, res) => {
+  const payload = verifySignedExportToken(req.params.token);
+  if (!payload) {
+    return res.status(403).json(toWhiteLabelError('FC_FORBIDDEN', 'Signed export link is invalid or expired.'));
+  }
+
+  const [job] = await db
+    .select()
+    .from(exportJobs)
+    .where(and(eq(exportJobs.id, payload.exportJobId), eq(exportJobs.tenantId, payload.tenantId)))
+    .limit(1);
+
+  if (!job || !job.storageKey || job.expiresAt < new Date()) {
+    return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND', 'Export artifact is no longer available.'));
+  }
+
+  const stored = await readEncryptedMediaObject(job.storageKey);
+  if (!stored) {
+    return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND', 'Export artifact not found in vault.'));
+  }
+
+  res.setHeader('Content-Type', stored.mimeType || 'application/octet-stream');
+  res.setHeader('Content-Disposition', `attachment; filename="${job.filename}"`);
+  res.setHeader('Cache-Control', 'private, no-store');
+  return res.send(stored.buffer);
+});
+
+apiRouter.get('/reports/exports/:id', requireAuth, requireTenantPermission('view_reports'), async (req: AuthedRequest, res) => {
+  const tenantId = req.auth!.effectiveTenantId;
+  const exportId = Number(req.params.id);
+  const [job] = await db
+    .select()
+    .from(exportJobs)
+    .where(and(eq(exportJobs.id, exportId), eq(exportJobs.tenantId, tenantId)))
+    .limit(1);
+  if (!job) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const canDownload = req.auth!.effectivePermissions.download_reports;
+  const downloadUrl =
+    canDownload && job.status === 'completed' && job.storageKey && job.expiresAt > new Date()
+      ? createSignedExportDownloadUrl({
+          tenantId,
+          exportJobId: job.id,
+          storageKey: job.storageKey,
+          filename: job.filename,
+          issuedToUserId: req.auth!.user.id,
+        }).url
+      : null;
+
+  res.json({ job: { ...job, downloadUrl } });
+});
+
+apiRouter.get('/reports/exports/:id/download', requireAuth, requireTenantPermission('download_reports'), async (req: AuthedRequest, res) => {
+  const tenantId = req.auth!.effectiveTenantId;
+  const exportId = Number(req.params.id);
+  const [job] = await db
+    .select()
+    .from(exportJobs)
+    .where(and(eq(exportJobs.id, exportId), eq(exportJobs.tenantId, tenantId)))
+    .limit(1);
+  if (!job || !job.storageKey) {
+    return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND', 'Export artifact is unavailable.'));
+  }
+  const stored = await readEncryptedMediaObject(job.storageKey);
+  if (!stored) {
+    return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND', 'Export artifact missing from vault.'));
+  }
+  res.setHeader('Content-Type', stored.mimeType || 'application/octet-stream');
+  res.setHeader('Content-Disposition', `attachment; filename="${job.filename}"`);
+  res.setHeader('Cache-Control', 'private, no-store');
+  return res.send(stored.buffer);
 });
 
 // ---------------------------------------------------------------------------
@@ -3722,6 +4394,9 @@ apiRouter.post('/admin/tenants', requireAuth, requireAdminAccess('manage_tenants
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  if (!isSafeThemeAssetUrl(parsed.data.logoUrl) || !isSafeThemeAssetUrl(parsed.data.faviconUrl)) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', 'Logo and favicon URLs must use HTTPS, HTTP, or PNG/JPEG/WEBP data URIs.'));
+  }
 
   const slug = `${parsed.data.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}-${Date.now().toString().slice(-4)}`;
   const primaryHex = parsed.data.primaryColor || parsed.data.accentColor;
@@ -3913,6 +4588,9 @@ apiRouter.put('/admin/tenants/:id/theme', requireAuth, requireAdminAccess('manag
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  if (!isSafeThemeAssetUrl(parsed.data.logoUrl) || !isSafeThemeAssetUrl(parsed.data.faviconUrl)) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', 'Logo and favicon URLs must use HTTPS, HTTP, or PNG/JPEG/WEBP data URIs.'));
+  }
 
   const tenantId = Number(req.params.id);
   const [theme] = await db
@@ -4118,16 +4796,95 @@ apiRouter.post('/admin/impersonate/end', requireAuth, requireAdminAccess(), asyn
   res.json({ ended: true });
 });
 
+function summarizeEncryptedCredentials(credentialsEnc: string) {
+  if (!credentialsEnc) {
+    return { configured: false, keys: [] as string[], maskedHints: {} as Record<string, string> };
+  }
+  try {
+    const parsed = JSON.parse(decryptField(credentialsEnc) || '{}') as Record<string, string>;
+    const keys = Object.keys(parsed).filter((k) => Boolean(parsed[k]));
+    const maskedHints: Record<string, string> = {};
+    for (const k of keys) {
+      const val = String(parsed[k]);
+      if (k === 'baseUrl' || k === 'mode') {
+        maskedHints[k] = val;
+      } else {
+        maskedHints[k] = val.length > 4 ? `••••${val.slice(-4)}` : '••••';
+      }
+    }
+    return { configured: keys.length > 0, keys, maskedHints };
+  } catch {
+    return { configured: false, keys: [] as string[], maskedHints: {} as Record<string, string> };
+  }
+}
+
 // Partners & Modular Native Voicebot Engine Config (STRICTLY RESTRICTED)
 apiRouter.get('/admin/partners', requireAuth, requireAdminAccess('manage_partners'), async (_req, res) => {
-  const providers = await db.select().from(voiceProviders).orderBy(voiceProviders.id);
-  const mappings = await db.select().from(tenantProviderConfigs);
-  const allTenants = await db.select({ id: tenants.id, name: tenants.name }).from(tenants);
+  const [providers, mappings, allTenants, syncLogsRaw, recentCalls] = await Promise.all([
+    db.select().from(voiceProviders).orderBy(voiceProviders.id),
+    db.select().from(tenantProviderConfigs),
+    db.select({ id: tenants.id, name: tenants.name, brandTitle: tenants.brandTitle }).from(tenants),
+    db.select().from(providerSyncLogs).orderBy(desc(providerSyncLogs.createdAt)).limit(40),
+    db
+      .select({
+        id: callLogs.id,
+        tenantId: callLogs.tenantId,
+        providerId: callLogs.providerId,
+        direction: callLogs.direction,
+        durationSec: callLogs.durationSec,
+        tenantChargeInr: callLogs.tenantChargeInr,
+        internalCostInr: callLogs.internalCostInr,
+        marginInr: callLogs.marginInr,
+        costMetadataJson: callLogs.costMetadataJson,
+        startedAt: callLogs.startedAt,
+      })
+      .from(callLogs)
+      .where(eq(callLogs.isTestCall, false))
+      .orderBy(desc(callLogs.startedAt))
+      .limit(200),
+  ]);
+
+  for (const p of providers) {
+    if (p.kind === 'external') {
+      registerPartnerAdapter(p.code, p.displayName);
+      registerForbiddenWhiteLabelTerms([p.code, p.displayName]);
+    }
+  }
+
   const tenantMap = new Map(allTenants.map((t) => [t.id, t.name]));
+  const providerMap = new Map(providers.map((p) => [p.id, p]));
+  const nativeProvider = providers.find((p) => p.code === 'native_voicebot');
+
+  const nativeCalls = recentCalls.filter(
+    (c) =>
+      (nativeProvider && c.providerId === nativeProvider.id) ||
+      (c.costMetadataJson as Record<string, unknown>)?.engine === 'native_voicebot'
+  );
+
+  let sttInr = 0;
+  let llmInr = 0;
+  let ttsInr = 0;
+  let telephonyInr = 0;
+  let totalRevenueInr = 0;
+  let totalInternalCostInr = 0;
+  let totalDurationSec = 0;
+
+  for (const c of nativeCalls) {
+    const meta = (c.costMetadataJson || {}) as Record<string, unknown>;
+    sttInr += Number(meta.sttCostInr || 0);
+    llmInr += Number(meta.llmCostInr || 0);
+    ttsInr += Number(meta.ttsCostInr || 0);
+    telephonyInr += Number(meta.telephonyCostInr || 0);
+    totalRevenueInr += Number(c.tenantChargeInr || 0);
+    totalInternalCostInr += Number(c.internalCostInr || 0);
+    totalDurationSec += Number(c.durationSec || 0);
+  }
 
   res.json({
     providers,
     registeredAdapters: listRegisteredAdapters(),
+    mappingSpecs: getProviderMappingSpecs(),
+    mediaStorageStatus: getMediaStorageStatus(),
     driverCatalog: {
       stt: [
         { code: 'gemini_transcribe', label: 'Gemini 3.5 Transcribe' },
@@ -4144,39 +4901,199 @@ apiRouter.get('/admin/partners', requireAuth, requireAdminAccess('manage_partner
         { code: 'sarvam_bulbul', label: 'Sarvam AI (Bulbul Indian)' },
         { code: 'murf_studio', label: 'Murf AI Studio' },
       ],
+      telephony: [
+        { code: 'sip_trunk', label: 'SIP Trunk (India DID)' },
+        { code: 'webrtc', label: 'WebRTC Browser Media' },
+      ],
     },
     mappings: mappings.map((m) => ({
       id: m.id,
       tenantId: m.tenantId,
       tenantName: tenantMap.get(m.tenantId) || `Tenant ${m.tenantId}`,
       providerId: m.providerId,
+      providerCode: providerMap.get(m.providerId)?.code || 'native_voicebot',
+      providerName: providerMap.get(m.providerId)?.displayName || 'Flow Comm Native Voicebot',
       opaqueWebhookToken: m.opaqueWebhookToken,
       engineConfigJson: m.engineConfigJson,
+      credentialsSummary: summarizeEncryptedCredentials(m.credentialsEnc),
       rateLimitPerSec: m.rateLimitPerSec,
       status: m.status,
       lastHealthCheckAt: m.lastHealthCheckAt,
       lastHealthStatus: m.lastHealthStatus,
     })),
+    syncLogs: syncLogsRaw.map((l) => ({
+      ...l,
+      tenantName: l.tenantId ? tenantMap.get(l.tenantId) || `Tenant ${l.tenantId}` : 'Platform',
+      providerCode: providerMap.get(l.providerId)?.code || 'unknown',
+      providerName: providerMap.get(l.providerId)?.displayName || 'Unknown Partner',
+    })),
+    nativeMarginSummary: {
+      totalNativeCalls: nativeCalls.length,
+      totalDurationSec,
+      totalRevenueInr: Number(totalRevenueInr.toFixed(4)),
+      totalInternalCostInr: Number(totalInternalCostInr.toFixed(4)),
+      totalMarginInr: Number((totalRevenueInr - totalInternalCostInr).toFixed(4)),
+      breakdown: {
+        sttInr: Number(sttInr.toFixed(4)),
+        llmInr: Number(llmInr.toFixed(4)),
+        ttsInr: Number(ttsInr.toFixed(4)),
+        telephonyInr: Number(telephonyInr.toFixed(4)),
+      },
+      recentCalls: nativeCalls.slice(0, 12).map((c) => ({
+        id: c.id,
+        tenantId: c.tenantId,
+        tenantName: tenantMap.get(c.tenantId) || `Tenant ${c.tenantId}`,
+        direction: c.direction,
+        durationSec: c.durationSec,
+        tenantChargeInr: c.tenantChargeInr,
+        internalCostInr: c.internalCostInr,
+        marginInr: c.marginInr,
+        costMetadata: c.costMetadataJson,
+        startedAt: c.startedAt,
+      })),
+    },
   });
+});
+
+apiRouter.post('/admin/partners', requireAuth, requireAdminAccess('manage_partners'), async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    code: z
+      .string()
+      .min(2)
+      .max(40)
+      .regex(/^[a-z0-9_]+$/i),
+    displayName: z.string().min(2).max(120),
+    status: z.enum(['active', 'sandbox', 'stub']).default('stub'),
+    capabilitiesJson: z.record(z.string(), z.unknown()).default({ stub: true, pollingFallback: true }),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+
+  const code = parsed.data.code.toLowerCase();
+  const [existing] = await db.select().from(voiceProviders).where(eq(voiceProviders.code, code)).limit(1);
+  if (existing) {
+    return res.status(409).json(toWhiteLabelError('FC_VALIDATION_ERROR', 'A voice provider with that code already exists.'));
+  }
+
+  const [created] = await db
+    .insert(voiceProviders)
+    .values({
+      code,
+      displayName: parsed.data.displayName.trim(),
+      kind: 'external',
+      status: parsed.data.status,
+      capabilitiesJson: parsed.data.capabilitiesJson,
+    })
+    .returning();
+
+  await db
+    .insert(partners)
+    .values({
+      code,
+      displayName: parsed.data.displayName.trim(),
+      kind: 'external',
+      status: parsed.data.status,
+      capabilitiesJson: parsed.data.capabilitiesJson,
+    })
+    .onConflictDoNothing({ target: partners.code });
+
+  registerPartnerAdapter(code, parsed.data.displayName.trim());
+  registerForbiddenWhiteLabelTerms([code, parsed.data.displayName.trim()]);
+
+  await auditFromRequest(req, {
+    tenantId: null,
+    action: 'ADMIN_PARTNER_REGISTERED',
+    resourceType: 'voice_provider',
+    resourceId: created.id,
+    after: { code: created.code, displayName: created.displayName, status: created.status },
+  });
+
+  res.status(201).json({ provider: created, registeredAdapters: listRegisteredAdapters() });
+});
+
+apiRouter.patch('/admin/partners/:code', requireAuth, requireAdminAccess('manage_partners'), async (req: AuthedRequest, res) => {
+  const code = req.params.code.toLowerCase();
+  const schema = z.object({
+    displayName: z.string().min(2).max(120).optional(),
+    status: z.enum(['active', 'sandbox', 'stub']).optional(),
+    capabilitiesJson: z.record(z.string(), z.unknown()).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+
+  const [before] = await db.select().from(voiceProviders).where(eq(voiceProviders.code, code)).limit(1);
+  if (!before) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const updates: Partial<typeof voiceProviders.$inferInsert> = {};
+  if (parsed.data.displayName !== undefined) updates.displayName = parsed.data.displayName.trim();
+  if (parsed.data.status !== undefined) updates.status = parsed.data.status;
+  if (parsed.data.capabilitiesJson !== undefined) updates.capabilitiesJson = parsed.data.capabilitiesJson;
+
+  const [updated] = await db
+    .update(voiceProviders)
+    .set(updates)
+    .where(eq(voiceProviders.id, before.id))
+    .returning();
+
+  await db
+    .update(partners)
+    .set({
+      ...(parsed.data.displayName !== undefined ? { displayName: parsed.data.displayName.trim() } : {}),
+      ...(parsed.data.status !== undefined ? { status: parsed.data.status } : {}),
+      ...(parsed.data.capabilitiesJson !== undefined ? { capabilitiesJson: parsed.data.capabilitiesJson } : {}),
+      updatedAt: new Date(),
+    })
+    .where(eq(partners.code, code));
+
+  await auditFromRequest(req, {
+    tenantId: null,
+    action: 'ADMIN_PARTNER_UPDATED',
+    resourceType: 'voice_provider',
+    resourceId: updated.id,
+    before: { status: before.status, displayName: before.displayName },
+    after: { status: updated.status, displayName: updated.displayName },
+  });
+
+  res.json({ provider: updated });
 });
 
 apiRouter.post('/admin/partners/mapping', requireAuth, requireAdminAccess('manage_partners'), async (req: AuthedRequest, res) => {
   const schema = z.object({
     tenantId: z.number().int().positive(),
-    providerCode: z.string(),
+    providerCode: z.string().min(2),
     engineConfig: z.record(z.string(), z.unknown()).default({}),
     credentials: z.record(z.string(), z.string()).default({}),
+    replaceCredentials: z.boolean().default(false),
     rateLimitPerSec: z.number().int().min(1).max(200).default(20),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
 
+  const providerCode = parsed.data.providerCode.toLowerCase();
   const [provider] = await db
     .select()
     .from(voiceProviders)
-    .where(eq(voiceProviders.code, parsed.data.providerCode))
+    .where(eq(voiceProviders.code, providerCode))
     .limit(1);
   if (!provider) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  registerPartnerAdapter(provider.code, provider.displayName);
+
+  // Validate SSRF-safe baseUrl if supplied
+  if (parsed.data.credentials.baseUrl && parsed.data.credentials.baseUrl.trim()) {
+    try {
+      parsed.data.credentials.baseUrl = validatePartnerBaseUrl(parsed.data.credentials.baseUrl);
+    } catch (err) {
+      return res
+        .status(400)
+        .json(
+          toWhiteLabelError(
+            'FC_VALIDATION_ERROR',
+            err instanceof Error ? err.message : 'Invalid partner base URL'
+          )
+        );
+    }
+  }
 
   const existing = await db
     .select()
@@ -4184,19 +5101,48 @@ apiRouter.post('/admin/partners/mapping', requireAuth, requireAdminAccess('manag
     .where(eq(tenantProviderConfigs.tenantId, parsed.data.tenantId))
     .limit(1);
 
+  const [partnerRow] = await db.select().from(partners).where(eq(partners.code, provider.code)).limit(1);
+
   if (existing[0]) {
+    let nextCredentialsEnc = existing[0].credentialsEnc;
+    const incomingClean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed.data.credentials)) {
+      if (typeof v === 'string' && v.trim()) {
+        incomingClean[k] = v.trim();
+      }
+    }
+
+    if (parsed.data.replaceCredentials) {
+      nextCredentialsEnc = encryptField(JSON.stringify(incomingClean));
+    } else if (Object.keys(incomingClean).length > 0) {
+      const prev = existing[0].credentialsEnc
+        ? (JSON.parse(decryptField(existing[0].credentialsEnc) || '{}') as Record<string, string>)
+        : {};
+      nextCredentialsEnc = encryptField(JSON.stringify({ ...prev, ...incomingClean }));
+    }
+
     const [updated] = await db
       .update(tenantProviderConfigs)
       .set({
         providerId: provider.id,
         engineConfigJson: parsed.data.engineConfig,
-        ...(Object.keys(parsed.data.credentials).length > 0
-          ? { credentialsEnc: encryptField(JSON.stringify(parsed.data.credentials)) }
-          : {}),
+        credentialsEnc: nextCredentialsEnc,
         rateLimitPerSec: parsed.data.rateLimitPerSec,
       })
       .where(eq(tenantProviderConfigs.id, existing[0].id))
       .returning();
+
+    if (partnerRow) {
+      await db
+        .update(tenantPartnerAccounts)
+        .set({
+          partnerId: partnerRow.id,
+          credentialsEnc: nextCredentialsEnc,
+          engineConfigJson: parsed.data.engineConfig,
+          updatedAt: new Date(),
+        })
+        .where(eq(tenantPartnerAccounts.tenantId, parsed.data.tenantId));
+    }
 
     // Also update tenant agents' provider assignment cleanly
     await db
@@ -4204,31 +5150,94 @@ apiRouter.post('/admin/partners/mapping', requireAuth, requireAdminAccess('manag
       .set({ providerId: provider.id, engineProfileJson: parsed.data.engineConfig })
       .where(eq(agents.tenantId, parsed.data.tenantId));
 
-    await recordAuditLog({
-      actorUserId: req.auth!.user.id,
+    await auditFromRequest(req, {
       tenantId: parsed.data.tenantId,
       action: 'ADMIN_PARTNER_MAPPING_UPDATED',
       resourceType: 'tenant_provider_config',
       resourceId: updated.id,
-      metadata: { providerCode: provider.code },
+      after: {
+        providerCode: provider.code,
+        rateLimitPerSec: updated.rateLimitPerSec,
+        credentialsRotated: Object.keys(incomingClean),
+      },
     });
 
-    return res.json({ mapping: updated });
+    return res.json({
+      mapping: {
+        id: updated.id,
+        tenantId: updated.tenantId,
+        providerId: updated.providerId,
+        providerCode: provider.code,
+        opaqueWebhookToken: updated.opaqueWebhookToken,
+        engineConfigJson: updated.engineConfigJson,
+        credentialsSummary: summarizeEncryptedCredentials(updated.credentialsEnc),
+        rateLimitPerSec: updated.rateLimitPerSec,
+        status: updated.status,
+        lastHealthCheckAt: updated.lastHealthCheckAt,
+        lastHealthStatus: updated.lastHealthStatus,
+      },
+    });
   }
+
+  const opaqueTok = `wh_${crypto.randomBytes(12).toString('hex')}`;
+  const cleanCreds: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed.data.credentials)) {
+    if (typeof v === 'string' && v.trim()) cleanCreds[k] = v.trim();
+  }
+  const encryptedCreds = encryptField(JSON.stringify(cleanCreds));
 
   const [created] = await db
     .insert(tenantProviderConfigs)
     .values({
       tenantId: parsed.data.tenantId,
       providerId: provider.id,
-      opaqueWebhookToken: `wh_${crypto.randomBytes(12).toString('hex')}`,
-      credentialsEnc: encryptField(JSON.stringify(parsed.data.credentials)),
+      opaqueWebhookToken: opaqueTok,
+      credentialsEnc: encryptedCreds,
       engineConfigJson: parsed.data.engineConfig,
       rateLimitPerSec: parsed.data.rateLimitPerSec,
     })
     .returning();
 
-  res.status(201).json({ mapping: created });
+  if (partnerRow) {
+    await db
+      .insert(tenantPartnerAccounts)
+      .values({
+        tenantId: parsed.data.tenantId,
+        partnerId: partnerRow.id,
+        opaqueAccountToken: opaqueTok,
+        credentialsEnc: encryptedCreds,
+        engineConfigJson: parsed.data.engineConfig,
+      })
+      .onConflictDoNothing();
+  }
+
+  await auditFromRequest(req, {
+    tenantId: parsed.data.tenantId,
+    action: 'ADMIN_PARTNER_MAPPING_CREATED',
+    resourceType: 'tenant_provider_config',
+    resourceId: created.id,
+    after: {
+      providerCode: provider.code,
+      rateLimitPerSec: created.rateLimitPerSec,
+      credentialKeys: Object.keys(cleanCreds),
+    },
+  });
+
+  res.status(201).json({
+    mapping: {
+      id: created.id,
+      tenantId: created.tenantId,
+      providerId: created.providerId,
+      providerCode: provider.code,
+      opaqueWebhookToken: created.opaqueWebhookToken,
+      engineConfigJson: created.engineConfigJson,
+      credentialsSummary: summarizeEncryptedCredentials(created.credentialsEnc),
+      rateLimitPerSec: created.rateLimitPerSec,
+      status: created.status,
+      lastHealthCheckAt: created.lastHealthCheckAt,
+      lastHealthStatus: created.lastHealthStatus,
+    },
+  });
 });
 
 apiRouter.post('/admin/partners/capability-check', requireAuth, requireAdminAccess('manage_partners'), async (req: AuthedRequest, res) => {
@@ -4236,7 +5245,13 @@ apiRouter.post('/admin/partners/capability-check', requireAuth, requireAdminAcce
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
 
-  const adapter = getVoiceAdapter(parsed.data.providerCode);
+  const code = parsed.data.providerCode.toLowerCase();
+  const [provider] = await db.select().from(voiceProviders).where(eq(voiceProviders.code, code)).limit(1);
+  if (provider) {
+    registerPartnerAdapter(provider.code, provider.displayName);
+  }
+
+  const adapter = getVoiceAdapter(code);
   const [cfg] = await db
     .select()
     .from(tenantProviderConfigs)
@@ -4248,16 +5263,209 @@ apiRouter.post('/admin/partners/capability-check', requireAuth, requireAdminAcce
     tenantId: parsed.data.tenantId,
     credentials,
     engineConfig: cfg?.engineConfigJson || {},
+    rateLimitPerSec: cfg?.rateLimitPerSec,
   });
 
   if (cfg) {
     await db
       .update(tenantProviderConfigs)
-      .set({ lastHealthCheckAt: new Date(), lastHealthStatus: health.mode })
+      .set({ lastHealthCheckAt: new Date(), lastHealthStatus: health.ok ? health.mode : 'degraded' })
       .where(eq(tenantProviderConfigs.id, cfg.id));
   }
 
+  if (provider) {
+    await db.insert(providerSyncLogs).values({
+      tenantId: parsed.data.tenantId,
+      providerId: provider.id,
+      operation: 'capability_check',
+      status: health.ok ? 'ok' : 'degraded',
+      latencyMs: health.latencyMs,
+      syncedCount: 0,
+      errorMessage: health.ok ? '' : health.details,
+      detailsJson: { mode: health.mode, capabilities: health.capabilities, details: health.details },
+    });
+  }
+
   res.json({ health });
+});
+
+apiRouter.post('/admin/partners/poll', requireAuth, requireAdminAccess('manage_partners'), async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    providerCode: z.string(),
+    tenantId: z.number().int().positive(),
+    sinceIso: z.string().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+
+  const code = parsed.data.providerCode.toLowerCase();
+  const [provider] = await db.select().from(voiceProviders).where(eq(voiceProviders.code, code)).limit(1);
+  if (!provider) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  registerPartnerAdapter(provider.code, provider.displayName);
+  const adapter = getVoiceAdapter(provider.code);
+  const [cfg] = await db
+    .select()
+    .from(tenantProviderConfigs)
+    .where(eq(tenantProviderConfigs.tenantId, parsed.data.tenantId))
+    .limit(1);
+
+  const [tenant] = await db.select().from(tenants).where(eq(tenants.id, parsed.data.tenantId)).limit(1);
+  if (!tenant) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const [defaultAgent] = await db
+    .select()
+    .from(agents)
+    .where(eq(agents.tenantId, tenant.id))
+    .orderBy(asc(agents.id))
+    .limit(1);
+
+  const credentials = cfg?.credentialsEnc ? JSON.parse(decryptField(cfg.credentialsEnc) || '{}') : {};
+  const sinceIso = parsed.data.sinceIso || new Date(Date.now() - 86400_000).toISOString();
+  const startedMs = Date.now();
+
+  try {
+    const records = await adapter.fetchCalls(
+      {
+        tenantId: tenant.id,
+        credentials,
+        engineConfig: cfg?.engineConfigJson || {},
+        rateLimitPerSec: cfg?.rateLimitPerSec,
+      },
+      sinceIso
+    );
+
+    const syncedCallIds: number[] = [];
+    for (const rec of records) {
+      const [existingCall] = await db
+        .select()
+        .from(callLogs)
+        .where(and(eq(callLogs.tenantId, tenant.id), eq(callLogs.externalCallRef, rec.externalCallRef)))
+        .limit(1);
+
+      const transcriptText = rec.transcript.map((t) => `${t.speaker}: ${t.text}`).join('\n');
+      const evalOutcome = await evaluateDisposition(tenant.id, {
+        transcriptText,
+        durationSec: rec.durationSec,
+        callStatus: rec.status,
+        providerDisposition: rec.providerDisposition || undefined,
+        extractedVars: rec.extractedVars,
+      });
+
+      const ratePerSec = Number(tenant.ratePerMinuteInr) / 60;
+      const costPerSec = Number(tenant.internalCostPerMinuteInr) / 60;
+      const gstPct = Number(tenant.gstPercent) / 100;
+      const charge = rec.durationSec * ratePerSec;
+      const gstInr = charge * gstPct;
+      const internalCost = rec.costMetadata?.totalCostInr ?? rec.durationSec * costPerSec;
+
+      if (existingCall) {
+        await db
+          .update(callLogs)
+          .set({
+            status: rec.status,
+            durationSec: rec.durationSec,
+            billableSec: rec.durationSec,
+            providerDisposition: rec.providerDisposition ?? existingCall.providerDisposition,
+            ...(existingCall.manualOverride
+              ? {}
+              : { disposition: evalOutcome.disposition, dispositionReason: evalOutcome.explanation }),
+            extractedVarsJson: rec.extractedVars,
+            transcriptEnc: encryptField(JSON.stringify(rec.transcript)),
+            ...(rec.costMetadata ? { costMetadataJson: rec.costMetadata as unknown as Record<string, unknown> } : {}),
+          })
+          .where(eq(callLogs.id, existingCall.id));
+        syncedCallIds.push(existingCall.id);
+      } else if (defaultAgent) {
+        const [inserted] = await db
+          .insert(callLogs)
+          .values({
+            tenantId: tenant.id,
+            agentId: defaultAgent.id,
+            providerId: provider.id,
+            direction: rec.direction || 'outbound',
+            leadName: String(rec.extractedVars.leadName || 'Synchronized Contact'),
+            phoneE164Enc: encryptField('+910000000000'),
+            phoneMasked: '+91 ••••• •••00',
+            status: rec.status,
+            disposition: evalOutcome.disposition,
+            providerDisposition: rec.providerDisposition ?? null,
+            dispositionReason: evalOutcome.explanation,
+            durationSec: rec.durationSec,
+            billableSec: rec.durationSec,
+            extractedVarsJson: rec.extractedVars,
+            transcriptEnc: encryptField(JSON.stringify(rec.transcript)),
+            isTestCall: false,
+            externalCallRef: rec.externalCallRef,
+            tenantChargeInr: charge.toFixed(4),
+            gstInr: gstInr.toFixed(4),
+            internalCostInr: internalCost.toFixed(4),
+            marginInr: (charge - internalCost).toFixed(4),
+            costMetadataJson: (rec.costMetadata || {
+              engine: provider.code,
+              durationSec: rec.durationSec,
+              totalCostInr: Number(internalCost.toFixed(4)),
+              currency: 'INR',
+            }) as Record<string, unknown>,
+            startedAt: rec.startedAtIso ? new Date(rec.startedAtIso) : new Date(),
+            endedAt: rec.endedAtIso ? new Date(rec.endedAtIso) : new Date(),
+          })
+          .returning();
+
+        try {
+          const recAudio = rec.recordingAudioBase64
+            ? Buffer.from(rec.recordingAudioBase64, 'base64')
+            : buildConfirmationWavBuffer(480, 0.8);
+          const [recArc, txArc] = await Promise.all([
+            archiveCallRecording({ tenantId: tenant.id, callId: inserted.id, audioBuffer: recAudio }),
+            archiveCallTranscript({ tenantId: tenant.id, callId: inserted.id, transcript: rec.transcript }),
+          ]);
+          await db
+            .update(callLogs)
+            .set({ recordingStorageKey: recArc.storageKey, transcriptStorageKey: txArc.storageKey })
+            .where(eq(callLogs.id, inserted.id));
+        } catch {
+          // Non-blocking fallback
+        }
+        syncedCallIds.push(inserted.id);
+      }
+    }
+
+    const latencyMs = Math.max(1, Date.now() - startedMs);
+    await db.insert(providerSyncLogs).values({
+      tenantId: tenant.id,
+      providerId: provider.id,
+      operation: 'poll_calls',
+      status: 'ok',
+      latencyMs,
+      syncedCount: syncedCallIds.length,
+      detailsJson: { sinceIso, syncedCallIds },
+    });
+
+    await auditFromRequest(req, {
+      tenantId: tenant.id,
+      action: 'ADMIN_PARTNER_POLL_EXECUTED',
+      resourceType: 'voice_provider',
+      resourceId: provider.id,
+      after: { providerCode: provider.code, syncedCount: syncedCallIds.length, latencyMs },
+    });
+
+    return res.json({ status: 'ok', syncedCount: syncedCallIds.length, callIds: syncedCallIds, latencyMs });
+  } catch (err) {
+    const latencyMs = Math.max(1, Date.now() - startedMs);
+    const errMsg = err instanceof Error ? err.message.slice(0, 220) : 'Polling failed';
+    await db.insert(providerSyncLogs).values({
+      tenantId: tenant.id,
+      providerId: provider.id,
+      operation: 'poll_calls',
+      status: 'error',
+      latencyMs,
+      syncedCount: 0,
+      errorMessage: errMsg,
+      detailsJson: { sinceIso },
+    });
+    return res.status(502).json(toWhiteLabelError('FC_VOICE_DISPATCH_UNAVAILABLE'));
+  }
 });
 
 // Super/Platform Admin Agent Prompt Versioning, Diff, Sync & Rollback
@@ -4764,6 +5972,224 @@ apiRouter.get('/admin/audit-logs', requireAuth, requireAdminAccess('view_audit_l
   });
 });
 
+apiRouter.get('/admin/overview', requireAuth, requireAdminAccess(), async (req: AuthedRequest, res) => {
+  const canViewBilling =
+    req.auth!.user.systemRole === 'SUPER_ADMIN' || req.auth!.platformPermissions.view_billing;
+
+  const [
+    allTenants,
+    allCampaigns,
+    allCalls,
+    allProviders,
+    allProviderConfigs,
+    recentSyncLogs,
+    openDlq,
+    failedExports,
+    failedImports,
+    statements,
+  ] = await Promise.all([
+    db.select().from(tenants).orderBy(tenants.id),
+    db.select().from(campaigns),
+    db.select().from(callLogs).where(eq(callLogs.isTestCall, false)).orderBy(desc(callLogs.startedAt)).limit(5000),
+    db.select().from(voiceProviders).orderBy(voiceProviders.id),
+    db.select().from(tenantProviderConfigs),
+    db.select().from(providerSyncLogs).orderBy(desc(providerSyncLogs.createdAt)).limit(100),
+    db.select().from(deadLetterEvents).where(eq(deadLetterEvents.status, 'open')).orderBy(desc(deadLetterEvents.id)).limit(50),
+    db.select().from(exportJobs).where(eq(exportJobs.status, 'failed')).limit(20),
+    db.select().from(leadImportJobs).where(eq(leadImportJobs.status, 'failed')).limit(20),
+    canViewBilling ? db.select().from(billingStatements).orderBy(desc(billingStatements.periodMonth)).limit(50) : Promise.resolve([]),
+  ]);
+
+  const todayIst = getDateKeyInTimezone(new Date(), 'Asia/Kolkata');
+  const todaysCallsList = allCalls.filter((c) => getDateKeyInTimezone(c.startedAt, 'Asia/Kolkata') === todayIst);
+  const todaysCalls = todaysCallsList.length;
+  const todaysConnectedCalls = todaysCallsList.filter((c) => c.status === 'completed').length;
+
+  const totalRevenueInr = allCalls.reduce((a, b) => a + Number(b.tenantChargeInr || 0), 0);
+  const totalGstInr = allCalls.reduce((a, b) => a + Number(b.gstInr || 0), 0);
+  const totalInternalCostInr = allCalls.reduce((a, b) => a + Number(b.internalCostInr || 0), 0);
+  const totalMarginInr = allCalls.reduce((a, b) => a + Number(b.marginInr || 0), 0);
+  const marginPct = totalRevenueInr > 0 ? Math.round((totalMarginInr / totalRevenueInr) * 1000) / 10 : 0;
+
+  const tenantMap = new Map(allTenants.map((t) => [t.id, t]));
+  const tenantBreakdown = allTenants.map((t) => {
+    const tCalls = allCalls.filter((c) => c.tenantId === t.id);
+    const tToday = tCalls.filter((c) => getDateKeyInTimezone(c.startedAt, t.timezone || 'Asia/Kolkata') === todayIst).length;
+    const tActiveCamp = allCampaigns.filter((c) => c.tenantId === t.id && c.status === 'running').length;
+    const tBillableSec = tCalls.reduce((a, b) => a + b.billableSec, 0);
+    const rev = tCalls.reduce((a, b) => a + Number(b.tenantChargeInr || 0), 0);
+    const cost = tCalls.reduce((a, b) => a + Number(b.internalCostInr || 0), 0);
+    const margin = tCalls.reduce((a, b) => a + Number(b.marginInr || 0), 0);
+    return {
+      id: t.id,
+      name: t.name,
+      slug: t.slug,
+      status: t.status,
+      ratePerMinuteInr: Number(t.ratePerMinuteInr),
+      billingPulseSec: t.billingPulseSec || 1,
+      showUsageToTenant: t.showUsageToTenant,
+      todaysCalls: tToday,
+      totalCalls: tCalls.length,
+      activeCampaigns: tActiveCamp,
+      billableSec: tBillableSec,
+      ...(canViewBilling
+        ? {
+            revenueInr: Math.round(rev * 100) / 100,
+            internalCostInr: Math.round(cost * 100) / 100,
+            marginInr: Math.round(margin * 100) / 100,
+          }
+        : {}),
+    };
+  });
+
+  const providerHealth = allProviders.map((vp) => {
+    const cfgs = allProviderConfigs.filter((c) => c.providerId === vp.id);
+    const logs = recentSyncLogs.filter((l) => l.providerId === vp.id);
+    const errCount = logs.filter((l) => l.status !== 'ok').length;
+    const latestCheck = cfgs
+      .map((c) => c.lastHealthCheckAt)
+      .filter((d): d is Date => Boolean(d))
+      .sort((a, b) => b.getTime() - a.getTime())[0];
+    return {
+      id: vp.id,
+      code: vp.code,
+      displayName: vp.displayName,
+      kind: vp.kind,
+      status: vp.status,
+      assignedTenantsCount: cfgs.length,
+      recentSyncTotal: logs.length,
+      recentErrorCount: errCount,
+      lastHealthStatus: cfgs[0]?.lastHealthStatus || vp.status,
+      lastHealthCheckAt: latestCheck ? latestCheck.toISOString() : null,
+    };
+  });
+
+  const recentFailedJobs = [
+    ...openDlq.map((d) => ({
+      kind: 'dlq' as const,
+      id: d.id,
+      tenantName: d.tenantId ? tenantMap.get(d.tenantId)?.name || `Tenant #${d.tenantId}` : 'Platform',
+      queueOrJob: d.queueName,
+      errorMessage: d.errorMessage,
+      attempts: d.attempts,
+      status: d.status,
+      createdAt: d.createdAt,
+    })),
+    ...failedExports.map((e) => ({
+      kind: 'export' as const,
+      id: e.id,
+      tenantName: tenantMap.get(e.tenantId)?.name || `Tenant #${e.tenantId}`,
+      queueOrJob: `export:${e.format}`,
+      errorMessage: e.errorMessage || 'Export failed',
+      attempts: 1,
+      status: e.status,
+      createdAt: e.createdAt,
+    })),
+    ...failedImports.map((i) => ({
+      kind: 'import' as const,
+      id: i.id,
+      tenantName: tenantMap.get(i.tenantId)?.name || `Tenant #${i.tenantId}`,
+      queueOrJob: `lead_import:${i.filename}`,
+      errorMessage: i.errorMessage || 'Import failed',
+      attempts: 1,
+      status: i.status,
+      createdAt: i.createdAt,
+    })),
+  ];
+
+  res.json({
+    summary: {
+      activeTenants: allTenants.filter((t) => t.status === 'active').length,
+      suspendedTenants: allTenants.filter((t) => t.status === 'suspended').length,
+      totalTenants: allTenants.length,
+      todaysCalls,
+      todaysConnectedCalls,
+      totalCallsAllTime: allCalls.length,
+      activeCampaigns: allCampaigns.filter((c) => c.status === 'running').length,
+      totalCampaigns: allCampaigns.length,
+      openDlqJobs: openDlq.length,
+      failedJobsTotal: openDlq.length + failedExports.length + failedImports.length,
+      revenueInr: canViewBilling ? Math.round(totalRevenueInr * 100) / 100 : null,
+      gstInr: canViewBilling ? Math.round(totalGstInr * 100) / 100 : null,
+      internalCostInr: canViewBilling ? Math.round(totalInternalCostInr * 100) / 100 : null,
+      marginInr: canViewBilling ? Math.round(totalMarginInr * 100) / 100 : null,
+      marginPct: canViewBilling ? marginPct : null,
+    },
+    providerHealth,
+    tenantBreakdown,
+    recentFailedJobs,
+    monthlyStatements: statements.map((s) => ({
+      ...s,
+      tenantName: tenantMap.get(s.tenantId)?.name || `Tenant #${s.tenantId}`,
+    })),
+  });
+});
+
+apiRouter.post('/admin/billing/statements/:id/status', requireAuth, requireAdminAccess('view_billing'), async (req: AuthedRequest, res) => {
+  const schema = z.object({ status: z.enum(['open', 'finalized', 'paid']) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+
+  const id = Number(req.params.id);
+  const [updated] = await db
+    .update(billingStatements)
+    .set({ status: parsed.data.status })
+    .where(eq(billingStatements.id, id))
+    .returning();
+  if (!updated) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  await auditFromRequest(req, {
+    tenantId: updated.tenantId,
+    action: 'BILLING_STATEMENT_STATUS_UPDATED',
+    resourceType: 'billing_statement',
+    resourceId: updated.statementNumber,
+    after: { status: updated.status },
+  });
+
+  res.json({ statement: updated });
+});
+
+apiRouter.get('/admin/queues', requireAuth, requireAdminAccess('manage_partners'), async (_req, res) => {
+  const [dispatchRows, importRows, exportRows, reclassRows, dlqRows] = await Promise.all([
+    db
+      .select({ status: campaignDispatchJobs.status, count: sql<number>`count(*)::int` })
+      .from(campaignDispatchJobs)
+      .groupBy(campaignDispatchJobs.status),
+    db
+      .select({ status: leadImportJobs.status, count: sql<number>`count(*)::int` })
+      .from(leadImportJobs)
+      .groupBy(leadImportJobs.status),
+    db
+      .select({ status: exportJobs.status, count: sql<number>`count(*)::int` })
+      .from(exportJobs)
+      .groupBy(exportJobs.status),
+    db
+      .select({ status: dispositionReclassJobs.status, count: sql<number>`count(*)::int` })
+      .from(dispositionReclassJobs)
+      .groupBy(dispositionReclassJobs.status),
+    db
+      .select({ status: deadLetterEvents.status, count: sql<number>`count(*)::int` })
+      .from(deadLetterEvents)
+      .groupBy(deadLetterEvents.status),
+  ]);
+
+  const toMap = (rows: Array<{ status: string; count: number }>) => {
+    const out: Record<string, number> = {};
+    for (const r of rows) out[r.status] = Number(r.count || 0);
+    return out;
+  };
+
+  res.json({
+    runtime: getQueueRuntimeInfo(),
+    campaignDispatch: toMap(dispatchRows),
+    leadImports: toMap(importRows),
+    exports: toMap(exportRows),
+    dispositionReclass: toMap(reclassRows),
+    dlq: toMap(dlqRows),
+    checkedAt: new Date().toISOString(),
+  });
+});
+
 apiRouter.get('/admin/dlq', requireAuth, requireAdminAccess('manage_partners'), async (_req, res) => {
   const events = await db.select().from(deadLetterEvents).orderBy(desc(deadLetterEvents.id)).limit(100);
   res.json({ events });
@@ -4856,6 +6282,8 @@ apiRouter.post(
   '/webhooks/v1/:opaqueToken',
   express.text({ type: '*/*' }),
   async (req, res) => {
+    const startedMs = Date.now();
+    let cfgRow: typeof tenantProviderConfigs.$inferSelect | undefined;
     try {
       const token = req.params.opaqueToken;
       const [cfg] = await db
@@ -4867,6 +6295,7 @@ apiRouter.post(
       if (!cfg) {
         return res.status(404).json({ ok: false });
       }
+      cfgRow = cfg;
 
       const [provider] = await db
         .select()
@@ -4874,29 +6303,176 @@ apiRouter.post(
         .where(eq(voiceProviders.id, cfg.providerId))
         .limit(1);
 
+      if (provider) {
+        registerPartnerAdapter(provider.code, provider.displayName);
+      }
+
       const adapter = getVoiceAdapter(provider?.code || 'native_voicebot');
       const credentials = cfg.credentialsEnc
         ? JSON.parse(decryptField(cfg.credentialsEnc) || '{}')
         : {};
       const rawBody = typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {});
       const event = await adapter.handleWebhook(
-        { tenantId: cfg.tenantId, credentials },
+        { tenantId: cfg.tenantId, credentials, engineConfig: cfg.engineConfigJson || {} },
         rawBody,
         req.headers as Record<string, string | undefined>
       );
+
+      // Update or persist call log from webhook event
+      const [existingCall] = await db
+        .select()
+        .from(callLogs)
+        .where(and(eq(callLogs.tenantId, cfg.tenantId), eq(callLogs.externalCallRef, event.externalCallRef)))
+        .limit(1);
+
+      const transcriptText = event.transcript.map((t) => `${t.speaker}: ${t.text}`).join('\n');
+      const evalOutcome = await evaluateDisposition(cfg.tenantId, {
+        transcriptText,
+        durationSec: event.durationSec,
+        callStatus: event.status,
+        providerDisposition: event.providerDisposition || undefined,
+        extractedVars: event.extractedVars,
+      });
+
+      let targetCallId = existingCall?.id;
+      if (existingCall) {
+        await db
+          .update(callLogs)
+          .set({
+            status: event.status,
+            durationSec: event.durationSec || existingCall.durationSec,
+            billableSec: event.durationSec || existingCall.billableSec,
+            providerDisposition: event.providerDisposition ?? existingCall.providerDisposition,
+            ...(existingCall.manualOverride
+              ? {}
+              : { disposition: evalOutcome.disposition, dispositionReason: evalOutcome.explanation }),
+            extractedVarsJson: { ...(existingCall.extractedVarsJson || {}), ...(event.extractedVars || {}) },
+            ...(event.transcript.length > 0 ? { transcriptEnc: encryptField(JSON.stringify(event.transcript)) } : {}),
+            ...(event.costMetadata ? { costMetadataJson: event.costMetadata as unknown as Record<string, unknown> } : {}),
+            endedAt: new Date(),
+          })
+          .where(eq(callLogs.id, existingCall.id));
+      } else {
+        const [tenant] = await db.select().from(tenants).where(eq(tenants.id, cfg.tenantId)).limit(1);
+        const [agent] = await db
+          .select()
+          .from(agents)
+          .where(eq(agents.tenantId, cfg.tenantId))
+          .orderBy(asc(agents.id))
+          .limit(1);
+
+        if (tenant && agent) {
+          const ratePerSec = Number(tenant.ratePerMinuteInr) / 60;
+          const costPerSec = Number(tenant.internalCostPerMinuteInr) / 60;
+          const gstPct = Number(tenant.gstPercent) / 100;
+          const charge = event.durationSec * ratePerSec;
+          const gstInr = charge * gstPct;
+          const internalCost = event.costMetadata?.totalCostInr ?? event.durationSec * costPerSec;
+
+          const [createdCall] = await db
+            .insert(callLogs)
+            .values({
+              tenantId: cfg.tenantId,
+              agentId: agent.id,
+              providerId: cfg.providerId,
+              direction: 'outbound',
+              leadName: String(event.extractedVars.leadName || 'Inbound / Webhook Contact'),
+              phoneE164Enc: encryptField('+910000000000'),
+              phoneMasked: '+91 ••••• •••00',
+              status: event.status,
+              disposition: evalOutcome.disposition,
+              providerDisposition: event.providerDisposition ?? null,
+              dispositionReason: evalOutcome.explanation,
+              durationSec: event.durationSec,
+              billableSec: event.durationSec,
+              extractedVarsJson: event.extractedVars,
+              transcriptEnc: encryptField(JSON.stringify(event.transcript)),
+              isTestCall: false,
+              externalCallRef: event.externalCallRef,
+              tenantChargeInr: charge.toFixed(4),
+              gstInr: gstInr.toFixed(4),
+              internalCostInr: internalCost.toFixed(4),
+              marginInr: (charge - internalCost).toFixed(4),
+              costMetadataJson: (event.costMetadata || {
+                engine: provider?.code || 'native_voicebot',
+                durationSec: event.durationSec,
+                totalCostInr: Number(internalCost.toFixed(4)),
+                currency: 'INR',
+              }) as Record<string, unknown>,
+              startedAt: new Date(Date.now() - event.durationSec * 1000),
+              endedAt: new Date(),
+            })
+            .returning();
+          targetCallId = createdCall.id;
+        }
+      }
+
+      if (targetCallId && (event.transcript.length > 0 || event.recordingAudioBase64)) {
+        try {
+          const updates: Partial<typeof callLogs.$inferInsert> = {};
+          if (event.recordingAudioBase64) {
+            const rec = await archiveCallRecording({
+              tenantId: cfg.tenantId,
+              callId: targetCallId,
+              audioBuffer: Buffer.from(event.recordingAudioBase64, 'base64'),
+              mimeType: event.recordingMime || 'audio/wav',
+            });
+            updates.recordingStorageKey = rec.storageKey;
+          }
+          if (event.transcript.length > 0) {
+            const tx = await archiveCallTranscript({
+              tenantId: cfg.tenantId,
+              callId: targetCallId,
+              transcript: event.transcript,
+            });
+            updates.transcriptStorageKey = tx.storageKey;
+          }
+          if (Object.keys(updates).length > 0) {
+            await db.update(callLogs).set(updates).where(eq(callLogs.id, targetCallId));
+          }
+        } catch {
+          // Non-blocking media archive
+        }
+      }
+
+      if (provider) {
+        await db.insert(providerSyncLogs).values({
+          tenantId: cfg.tenantId,
+          providerId: provider.id,
+          operation: 'webhook',
+          status: 'ok',
+          latencyMs: Math.max(1, Date.now() - startedMs),
+          syncedCount: 1,
+          detailsJson: { eventType: event.eventType, status: event.status },
+        });
+      }
 
       await recordAuditLog({
         tenantId: cfg.tenantId,
         action: 'WEBHOOK_INGESTED',
         resourceType: 'webhook',
         resourceId: event.externalCallRef,
-        metadata: { status: event.status, durationSec: event.durationSec },
+        metadata: { status: event.status, durationSec: event.durationSec, callId: targetCallId || null },
       });
 
-      res.json({ ok: true, received: event.eventType });
+      res.json({ ok: true, received: event.eventType, callId: targetCallId || null });
     } catch (err) {
-      console.error('Webhook ingress error:', err);
-      res.status(400).json({ ok: false });
+      if (cfgRow) {
+        try {
+          await db.insert(providerSyncLogs).values({
+            tenantId: cfgRow.tenantId,
+            providerId: cfgRow.providerId,
+            operation: 'webhook',
+            status: 'error',
+            latencyMs: Math.max(1, Date.now() - startedMs),
+            syncedCount: 0,
+            errorMessage: err instanceof Error ? err.message.slice(0, 200) : 'Webhook verification failed',
+          });
+        } catch {
+          // ignore
+        }
+      }
+      res.status(400).json({ ok: false, ...toWhiteLabelError('FC_VALIDATION_ERROR', 'Webhook payload rejected.') });
     }
   }
 );

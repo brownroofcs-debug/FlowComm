@@ -19,6 +19,7 @@ import {
 } from '../../shared/permissions.ts';
 import { ensurePlatformSeeded } from '../lib/bootstrap.ts';
 import { hashOpaqueToken } from '../lib/crypto.ts';
+import { logError } from '../lib/logger.ts';
 
 export const IDLE_TIMEOUT_MINUTES = Math.max(5, Number(process.env.SESSION_IDLE_MINUTES || 30));
 export const ABSOLUTE_TIMEOUT_HOURS = Math.max(1, Number(process.env.SESSION_ABSOLUTE_HOURS || 12));
@@ -255,7 +256,7 @@ export async function requireAuth(req: AuthedRequest, res: Response, next: NextF
 
     next();
   } catch (err) {
-    console.error('Auth verification error:', err);
+    logError('auth_verification_error', err);
     return res.status(401).json(toWhiteLabelError('FC_AUTH_REQUIRED'));
   }
 }

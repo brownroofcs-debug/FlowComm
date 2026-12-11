@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { isSafeMediaUrl, useAuth } from '../context/AuthContext.tsx';
 import { StatusLabel } from '../components/StatusBadge.tsx';
-import { formatDateTimeIst } from '../../shared/formatters.ts';
+import { formatDateTimeIst, formatDurationHuman, formatInr, formatInrLakhSummary } from '../../shared/formatters.ts';
 import { PLATFORM_PERMISSIONS } from '../../shared/permissions.ts';
 
 interface TenantDomainItem {
@@ -66,6 +66,13 @@ interface DriverOption {
   label: string;
 }
 
+interface MappingSpecItem {
+  code: string;
+  statusMap: Record<string, string>;
+  outcomeMap: Record<string, string>;
+  extractedFieldMap: Record<string, string>;
+}
+
 interface PartnersData {
   providers: Array<{
     id: number;
@@ -75,21 +82,78 @@ interface PartnersData {
     status: string;
     capabilitiesJson: Record<string, unknown>;
   }>;
+  registeredAdapters?: Array<{ code: string; displayName: string; kind: string }>;
+  mappingSpecs?: Record<string, MappingSpecItem>;
+  mediaStorageStatus?: {
+    driver: string;
+    bucketConfigured: boolean;
+    region: string;
+    localVaultRoot: string;
+    encryption: string;
+    s3ServerSideEncryption: string;
+  };
   driverCatalog: {
     stt: DriverOption[];
     llm: DriverOption[];
     tts: DriverOption[];
+    telephony?: DriverOption[];
   };
   mappings: Array<{
     id: number;
     tenantId: number;
     tenantName: string;
     providerId: number;
+    providerCode: string;
+    providerName: string;
     opaqueWebhookToken: string;
     engineConfigJson: Record<string, string>;
+    credentialsSummary?: {
+      configured: boolean;
+      keys: string[];
+      maskedHints: Record<string, string>;
+    };
     rateLimitPerSec: number;
+    lastHealthCheckAt?: string | null;
     lastHealthStatus: string | null;
   }>;
+  syncLogs?: Array<{
+    id: number;
+    tenantId: number | null;
+    tenantName: string;
+    providerCode: string;
+    providerName: string;
+    operation: string;
+    status: string;
+    latencyMs: number;
+    syncedCount: number;
+    errorMessage: string;
+    createdAt: string;
+  }>;
+  nativeMarginSummary?: {
+    totalNativeCalls: number;
+    totalDurationSec: number;
+    totalRevenueInr: number;
+    totalInternalCostInr: number;
+    totalMarginInr: number;
+    breakdown: {
+      sttInr: number;
+      llmInr: number;
+      ttsInr: number;
+      telephonyInr: number;
+    };
+    recentCalls: Array<{
+      id: number;
+      tenantId: number;
+      tenantName: string;
+      direction: string;
+      durationSec: number;
+      tenantChargeInr: string;
+      internalCostInr: string;
+      marginInr: string;
+      costMetadata: Record<string, unknown>;
+      startedAt: string;
+    }>;
+  };
 }
 
 interface PlatformAdminItem {
@@ -127,6 +191,91 @@ interface DlqItem {
   errorMessage: string;
   attempts: number;
   status: string;
+}
+
+interface QueueMetricsData {
+  runtime: {
+    backend: string;
+    redisConfigured: boolean;
+    queueName: string;
+  };
+  campaignDispatch: Record<string, number>;
+  leadImports: Record<string, number>;
+  exports: Record<string, number>;
+  dispositionReclass: Record<string, number>;
+  dlq: Record<string, number>;
+  checkedAt: string;
+}
+
+interface AdminOverviewData {
+  summary: {
+    activeTenants: number;
+    suspendedTenants: number;
+    totalTenants: number;
+    todaysCalls: number;
+    todaysConnectedCalls: number;
+    totalCallsAllTime: number;
+    activeCampaigns: number;
+    totalCampaigns: number;
+    openDlqJobs: number;
+    failedJobsTotal: number;
+    revenueInr: number | null;
+    gstInr: number | null;
+    internalCostInr: number | null;
+    marginInr: number | null;
+    marginPct: number | null;
+  };
+  providerHealth: Array<{
+    id: number;
+    code: string;
+    displayName: string;
+    kind: string;
+    status: string;
+    assignedTenantsCount: number;
+    recentSyncTotal: number;
+    recentErrorCount: number;
+    lastHealthStatus: string;
+    lastHealthCheckAt: string | null;
+  }>;
+  tenantBreakdown: Array<{
+    id: number;
+    name: string;
+    slug: string;
+    status: string;
+    ratePerMinuteInr: number;
+    billingPulseSec: number;
+    showUsageToTenant: boolean;
+    todaysCalls: number;
+    totalCalls: number;
+    activeCampaigns: number;
+    billableSec: number;
+    revenueInr?: number;
+    internalCostInr?: number;
+    marginInr?: number;
+  }>;
+  recentFailedJobs: Array<{
+    kind: 'dlq' | 'export' | 'import';
+    id: number;
+    tenantName: string;
+    queueOrJob: string;
+    errorMessage: string;
+    attempts: number;
+    status: string;
+    createdAt: string;
+  }>;
+  monthlyStatements: Array<{
+    id: number;
+    tenantId: number;
+    tenantName: string;
+    periodMonth: string;
+    statementNumber: string;
+    totalCalls: number;
+    telephonyChargeInr: string;
+    gstInr: string;
+    totalPayableInr: string;
+    marginInr: string;
+    status: string;
+  }>;
 }
 
 interface TenantFormState {
@@ -188,18 +337,12 @@ export const AdminConsoleView: React.FC = () => {
   const isSuperAdmin = profile?.user.systemRole === 'SUPER_ADMIN';
   const canManageTenants = Boolean(profile?.platformPermissions.manage_tenants);
   const canManagePartners = Boolean(profile?.platformPermissions.manage_partners);
+  const canViewBilling = isSuperAdmin || Boolean(profile?.platformPermissions.view_billing);
   const canViewAudit = Boolean(profile?.platformPermissions.view_audit_logs);
   const canImpersonate = Boolean(profile?.platformPermissions.impersonate_tenant);
 
-  const initialTab = canManageTenants
-    ? 'tenants'
-    : canManagePartners
-    ? 'partners'
-    : canViewAudit
-    ? 'audit'
-    : 'tenants';
-
-  const [subTab, setSubTab] = useState<'tenants' | 'partners' | 'admins' | 'audit' | 'dlq'>(initialTab);
+  const [subTab, setSubTab] = useState<'overview' | 'tenants' | 'partners' | 'admins' | 'audit' | 'dlq'>('overview');
+  const [overview, setOverview] = useState<AdminOverviewData | null>(null);
   const [tenants, setTenants] = useState<AdminTenant[]>([]);
   const [partners, setPartners] = useState<PartnersData | null>(null);
   const [platformAdmins, setPlatformAdmins] = useState<PlatformAdminItem[]>([]);
@@ -208,6 +351,7 @@ export const AdminConsoleView: React.FC = () => {
   const [auditActionFilter, setAuditActionFilter] = useState<string>('');
   const [expandedAuditId, setExpandedAuditId] = useState<number | null>(null);
   const [dlq, setDlq] = useState<DlqItem[]>([]);
+  const [queueMetrics, setQueueMetrics] = useState<QueueMetricsData | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [issuedInviteToken, setIssuedInviteToken] = useState<string | null>(null);
   const [issuedAdminToken, setIssuedAdminToken] = useState<string | null>(null);
@@ -223,8 +367,19 @@ export const AdminConsoleView: React.FC = () => {
     sttDriver: '',
     llmDriver: '',
     ttsDriver: '',
-    telephonyDriver: 'webrtc',
+    telephonyDriver: 'sip_trunk',
+    rateLimitPerSec: 20,
+    baseUrl: '',
+    apiKey: '',
+    webhookSecret: '',
   });
+
+  const [newPartner, setNewPartner] = useState({
+    code: '',
+    displayName: '',
+    status: 'stub' as 'stub' | 'sandbox' | 'active',
+  });
+  const [selectedMappingSpec, setSelectedMappingSpec] = useState('');
 
   const [adminInvite, setAdminInvite] = useState({
     email: '',
@@ -251,7 +406,8 @@ export const AdminConsoleView: React.FC = () => {
   };
 
   const load = async () => {
-    const [tRes, pRes, dRes, paRes] = await Promise.all([
+    const [ovRes, tRes, pRes, dRes, qRes, paRes] = await Promise.all([
+      apiFetch<AdminOverviewData>('/api/admin/overview').catch(() => null),
       canManageTenants
         ? apiFetch<{ tenants: AdminTenant[] }>('/api/admin/tenants').catch(() => ({ tenants: [] }))
         : Promise.resolve({ tenants: [] }),
@@ -261,12 +417,22 @@ export const AdminConsoleView: React.FC = () => {
       canManagePartners
         ? apiFetch<{ events: DlqItem[] }>('/api/admin/dlq').catch(() => ({ events: [] }))
         : Promise.resolve({ events: [] }),
+      canManagePartners
+        ? apiFetch<QueueMetricsData>('/api/admin/queues').catch(() => null)
+        : Promise.resolve(null),
       isSuperAdmin
         ? apiFetch<{ admins: PlatformAdminItem[] }>('/api/admin/platform-admins').catch(() => ({ admins: [] }))
         : Promise.resolve({ admins: [] }),
     ]);
+    setOverview(ovRes);
     setTenants(tRes.tenants);
     setPartners(pRes);
+    if (pRes?.mappingSpecs) {
+      const specKeys = Object.keys(pRes.mappingSpecs);
+      if (specKeys.length > 0) {
+        setSelectedMappingSpec((prev) => prev || specKeys[0]);
+      }
+    }
     if (pRes?.driverCatalog) {
       setMapForm((prev) => ({
         ...prev,
@@ -276,6 +442,7 @@ export const AdminConsoleView: React.FC = () => {
       }));
     }
     setDlq(dRes.events);
+    setQueueMetrics(qRes);
     setPlatformAdmins(paRes.admins);
     await loadAuditLogs();
   };
@@ -485,20 +652,53 @@ export const AdminConsoleView: React.FC = () => {
 
   const handleSaveMapping = async (e: React.FormEvent) => {
     e.preventDefault();
+    const credentials: Record<string, string> = {};
+    if (mapForm.baseUrl.trim()) credentials.baseUrl = mapForm.baseUrl.trim();
+    if (mapForm.apiKey.trim()) credentials.apiKey = mapForm.apiKey.trim();
+    if (mapForm.webhookSecret.trim()) credentials.webhookSecret = mapForm.webhookSecret.trim();
+
     await apiFetch('/api/admin/partners/mapping', {
       method: 'POST',
       body: JSON.stringify({
         tenantId: mapForm.tenantId,
         providerCode: mapForm.providerCode,
+        rateLimitPerSec: Number(mapForm.rateLimitPerSec) || 20,
         engineConfig: {
           sttDriver: mapForm.sttDriver,
           llmDriver: mapForm.llmDriver,
           ttsDriver: mapForm.ttsDriver,
           telephonyDriver: mapForm.telephonyDriver,
         },
+        credentials,
       }),
     });
-    setNotice('Provider & modular voice engine drivers saved.');
+    setMapForm((prev) => ({ ...prev, apiKey: '', webhookSecret: '', baseUrl: '' }));
+    setNotice('Provider assignment, voice pipeline drivers, and encrypted credentials saved.');
+    await load();
+  };
+
+  const handleRegisterPartner = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newPartner.code.trim() || !newPartner.displayName.trim()) return;
+    await apiFetch('/api/admin/partners', {
+      method: 'POST',
+      body: JSON.stringify({
+        code: newPartner.code.trim().toLowerCase(),
+        displayName: newPartner.displayName.trim(),
+        status: newPartner.status,
+      }),
+    });
+    setNotice(`External partner "${newPartner.displayName.trim()}" registered behind unified adapter interface.`);
+    setNewPartner({ code: '', displayName: '', status: 'stub' });
+    await load();
+  };
+
+  const handleUpdatePartnerStatus = async (code: string, status: string) => {
+    await apiFetch(`/api/admin/partners/${encodeURIComponent(code)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    });
+    setNotice(`Provider ${code} mode set to ${status}.`);
     await load();
   };
 
@@ -511,6 +711,21 @@ export const AdminConsoleView: React.FC = () => {
       }
     );
     setHealthOut(`${providerCode} [${res.health.mode.toUpperCase()}, ${res.health.latencyMs}ms]: ${res.health.details}`);
+    await load();
+  };
+
+  const runPartnerPoll = async (providerCode: string) => {
+    const res = await apiFetch<{ status: string; syncedCount: number; latencyMs: number }>(
+      '/api/admin/partners/poll',
+      {
+        method: 'POST',
+        body: JSON.stringify({ providerCode, tenantId: mapForm.tenantId }),
+      }
+    );
+    setHealthOut(
+      `${providerCode} polling fallback complete [${res.latencyMs}ms]: synchronized ${res.syncedCount} call record(s).`
+    );
+    await load();
   };
 
   const handleInvitePlatformAdmin = async (e: React.FormEvent) => {
@@ -575,6 +790,15 @@ export const AdminConsoleView: React.FC = () => {
     await load();
   };
 
+  const handleUpdateStatementStatus = async (id: number, status: 'open' | 'finalized' | 'paid') => {
+    await apiFetch(`/api/admin/billing/statements/${id}/status`, {
+      method: 'POST',
+      body: JSON.stringify({ status }),
+    });
+    setNotice(`Monthly billing statement marked as ${status}.`);
+    await load();
+  };
+
   const runRetentionPurge = async () => {
     const res = await apiFetch<{ purgedCalls: number }>('/api/admin/retention/run', { method: 'POST' });
     setNotice(`DPDP retention purge completed: ${res.purgedCalls} expired records removed.`);
@@ -619,11 +843,12 @@ export const AdminConsoleView: React.FC = () => {
 
       <div className="flex flex-wrap items-center gap-6 border-b border-[var(--border-subtle)] text-xs font-medium">
         {[
+          { id: 'overview', label: 'Platform Overview' },
           ...(canManageTenants ? [{ id: 'tenants', label: 'Tenants, Domains & Themes' }] : []),
           ...(canManagePartners ? [{ id: 'partners', label: 'Partners & Native Engine' }] : []),
           ...(isSuperAdmin ? [{ id: 'admins', label: 'Platform Admins' }] : []),
           ...(canViewAudit ? [{ id: 'audit', label: 'CERT-In Audit Logs' }] : []),
-          ...(canManagePartners ? [{ id: 'dlq', label: 'Dead Letter Queue' }] : []),
+          ...(canManagePartners ? [{ id: 'dlq', label: 'Queue & DLQ Monitor' }] : []),
         ].map((tab) => {
           const active = subTab === tab.id;
           return (
@@ -631,7 +856,7 @@ export const AdminConsoleView: React.FC = () => {
               key={tab.id}
               type="button"
               onClick={() => setSubTab(tab.id as typeof subTab)}
-              className="pb-2.5 transition-colors whitespace-nowrap"
+              className="pb-2.5 transition-colors whitespace-nowrap shrink-0"
               style={{
                 color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
                 borderBottom: active ? '2px solid var(--brand-primary)' : '2px solid transparent',
@@ -649,6 +874,271 @@ export const AdminConsoleView: React.FC = () => {
           style={{ backgroundColor: 'var(--status-info-bg)', color: 'var(--status-info-text)' }}
         >
           {notice}
+        </div>
+      )}
+
+      {subTab === 'overview' && overview && (
+        <div className="space-y-6">
+          {/* Platform KPI Strip */}
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+              <div className="text-xs text-[var(--text-secondary)]">Active Tenants</div>
+              <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-[var(--text-primary)]">
+                {overview.summary.activeTenants} / {overview.summary.totalTenants}
+              </div>
+              <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                {overview.summary.suspendedTenants} suspended
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+              <div className="text-xs text-[var(--text-secondary)]">Today&apos;s Calls (IST)</div>
+              <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-[var(--text-primary)]">
+                {overview.summary.todaysCalls.toLocaleString('en-IN')}
+              </div>
+              <div className="mt-0.5 text-[11px] text-[var(--text-secondary)] tabular-nums">
+                {overview.summary.todaysConnectedCalls} connected · {overview.summary.totalCallsAllTime} all-time
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+              <div className="text-xs text-[var(--text-secondary)]">Active Campaigns</div>
+              <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-[var(--text-primary)]">
+                {overview.summary.activeCampaigns} / {overview.summary.totalCampaigns}
+              </div>
+              <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">Live dialing vs configured</div>
+            </div>
+
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+              <div className="text-xs text-[var(--text-secondary)]">Platform Revenue &amp; Margin</div>
+              <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-[var(--text-primary)]">
+                {overview.summary.revenueInr !== null ? formatInrLakhSummary(overview.summary.revenueInr) : 'Restricted'}
+              </div>
+              <div className="mt-0.5 text-[11px] font-mono tabular-nums text-[var(--status-success-text)]">
+                {overview.summary.marginInr !== null
+                  ? `Margin ${formatInr(overview.summary.marginInr, true)} (${overview.summary.marginPct ?? 0}%)`
+                  : 'Requires view_billing capability'}
+              </div>
+            </div>
+
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+              <div className="text-xs text-[var(--text-secondary)]">Failed &amp; Open DLQ Jobs</div>
+              <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-[var(--text-primary)]">
+                {overview.summary.failedJobsTotal}
+              </div>
+              <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                {overview.summary.openDlqJobs} open DLQ event(s)
+              </div>
+            </div>
+          </div>
+
+          {/* Provider / Partner Health + Failed Jobs */}
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+              <div className="border-b border-[var(--border-subtle)] px-5 py-3 flex items-center justify-between">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                  <Activity className="h-4 w-4" style={{ color: 'var(--brand-accent)' }} />
+                  <span>Voice Engine &amp; Partner Health</span>
+                </div>
+                <span className="text-[11px] text-[var(--text-secondary)]">Restricted platform telemetry</span>
+              </div>
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                  <tr>
+                    <th className="px-4 py-2 font-medium">Adapter</th>
+                    <th className="px-4 py-2 font-medium">Status</th>
+                    <th className="px-4 py-2 font-medium text-right">Tenants</th>
+                    <th className="px-4 py-2 font-medium text-right">Syncs / Err</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-subtle)]">
+                  {overview.providerHealth.map((ph) => (
+                    <tr key={ph.id}>
+                      <td className="px-4 py-2.5">
+                        <div className="font-medium text-[var(--text-primary)]">{ph.displayName}</div>
+                        <div className="font-mono text-[10px] text-[var(--text-secondary)]">
+                          {ph.code} · {ph.kind}
+                        </div>
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <StatusLabel label={ph.lastHealthStatus || ph.status} />
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums">{ph.assignedTenantsCount}</td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums">
+                        {ph.recentSyncTotal} /{' '}
+                        <span className={ph.recentErrorCount > 0 ? 'text-[var(--status-danger-text)]' : ''}>
+                          {ph.recentErrorCount}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+              <div className="border-b border-[var(--border-subtle)] px-5 py-3 flex items-center justify-between">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                  <AlertTriangle className="h-4 w-4 text-[var(--status-warning-text)]" />
+                  <span>Recent Failed &amp; DLQ Jobs</span>
+                </div>
+                {canManagePartners && (
+                  <button
+                    type="button"
+                    onClick={() => setSubTab('dlq')}
+                    className="text-xs font-medium hover:underline"
+                    style={{ color: 'var(--brand-primary)' }}
+                  >
+                    Manage DLQ
+                  </button>
+                )}
+              </div>
+              {overview.recentFailedJobs.length === 0 ? (
+                <p className="p-5 text-xs text-[var(--text-secondary)]">
+                  All export, lead import, and campaign dispatch queues are healthy.
+                </p>
+              ) : (
+                <div className="divide-y divide-[var(--border-subtle)]">
+                  {overview.recentFailedJobs.slice(0, 8).map((fj) => (
+                    <div key={`${fj.kind}-${fj.id}`} className="px-4 py-2.5 text-xs flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="font-mono font-medium text-[var(--text-primary)]">
+                          [{fj.kind.toUpperCase()}] {fj.queueOrJob} · {fj.tenantName}
+                        </div>
+                        <div className="text-[11px] text-[var(--text-secondary)] truncate">{fj.errorMessage}</div>
+                      </div>
+                      <StatusLabel label={fj.status} />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Per-Tenant Performance & Margin */}
+          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+            <div className="border-b border-[var(--border-subtle)] px-5 py-3 text-xs font-semibold text-[var(--text-primary)]">
+              Per-Tenant Activity, Billing Configuration &amp; Platform Margin
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                  <tr>
+                    <th className="px-4 py-2 font-medium">Tenant</th>
+                    <th className="px-4 py-2 font-medium">Status</th>
+                    <th className="px-4 py-2 font-medium text-right">Today Calls</th>
+                    <th className="px-4 py-2 font-medium text-right">Total Calls</th>
+                    <th className="px-4 py-2 font-medium text-right">Billable Time</th>
+                    <th className="px-4 py-2 font-medium text-right">Rate / Pulse</th>
+                    {canViewBilling && (
+                      <>
+                        <th className="px-4 py-2 font-medium text-right">Billed Rev</th>
+                        <th className="px-4 py-2 font-medium text-right">COGS</th>
+                        <th className="px-4 py-2 font-medium text-right">Margin</th>
+                      </>
+                    )}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-subtle)]">
+                  {overview.tenantBreakdown.map((t) => (
+                    <tr key={t.id}>
+                      <td className="px-4 py-2.5 font-medium text-[var(--text-primary)]">{t.name}</td>
+                      <td className="px-4 py-2.5">
+                        <StatusLabel label={t.status} />
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums">{t.todaysCalls}</td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums">{t.totalCalls}</td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums">
+                        {formatDurationHuman(t.billableSec)}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums text-[var(--text-secondary)]">
+                        Rs {t.ratePerMinuteInr.toFixed(2)}/m ({t.billingPulseSec}s)
+                      </td>
+                      {canViewBilling && (
+                        <>
+                          <td className="px-4 py-2.5 text-right font-mono tabular-nums">
+                            {formatInr(t.revenueInr || 0, true)}
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono tabular-nums text-[var(--text-secondary)]">
+                            {formatInr(t.internalCostInr || 0, true)}
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono font-medium tabular-nums text-[var(--status-success-text)]">
+                            {formatInr(t.marginInr || 0, true)}
+                          </td>
+                        </>
+                      )}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Monthly Statements Management */}
+          {canViewBilling && overview.monthlyStatements.length > 0 && (
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+              <div className="border-b border-[var(--border-subtle)] px-5 py-3 text-xs font-semibold text-[var(--text-primary)]">
+                Platform Monthly Billing Statements
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                    <tr>
+                      <th className="px-4 py-2 font-medium">Statement #</th>
+                      <th className="px-4 py-2 font-medium">Tenant</th>
+                      <th className="px-4 py-2 font-medium">Period</th>
+                      <th className="px-4 py-2 font-medium text-right">Calls</th>
+                      <th className="px-4 py-2 font-medium text-right">Total Incl. GST</th>
+                      <th className="px-4 py-2 font-medium text-right">Margin</th>
+                      <th className="px-4 py-2 font-medium">Status</th>
+                      <th className="px-4 py-2 font-medium text-right">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-subtle)]">
+                    {overview.monthlyStatements.map((s) => (
+                      <tr key={s.id}>
+                        <td className="px-4 py-2 font-mono">{s.statementNumber}</td>
+                        <td className="px-4 py-2 text-[var(--text-primary)]">{s.tenantName}</td>
+                        <td className="px-4 py-2 font-mono">{s.periodMonth}</td>
+                        <td className="px-4 py-2 text-right font-mono tabular-nums">{s.totalCalls}</td>
+                        <td className="px-4 py-2 text-right font-mono tabular-nums font-medium">
+                          {formatInr(s.totalPayableInr, true)}
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono tabular-nums text-[var(--status-success-text)]">
+                          {formatInr(s.marginInr, true)}
+                        </td>
+                        <td className="px-4 py-2">
+                          <StatusLabel label={s.status} />
+                        </td>
+                        <td className="px-4 py-2 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            {s.status === 'open' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleUpdateStatementStatus(s.id, 'finalized')}
+                                className="rounded border border-[var(--border-subtle)] px-2 py-1 text-[11px] font-medium hover:bg-[var(--bg-subtle)]"
+                              >
+                                Finalize
+                              </button>
+                            )}
+                            {s.status !== 'paid' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleUpdateStatementStatus(s.id, 'paid')}
+                                className="rounded border border-[var(--border-subtle)] px-2 py-1 text-[11px] font-medium hover:bg-[var(--bg-subtle)]"
+                              >
+                                Mark Paid
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1150,25 +1640,64 @@ export const AdminConsoleView: React.FC = () => {
 
       {subTab === 'partners' && partners && (
         <div className="space-y-6">
+          {/* Media Storage & White-Label Isolation Summary Strip */}
+          {partners.mediaStorageStatus && (
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div>
+                <span className="font-semibold text-[var(--text-primary)]">Encrypted Media Vault:</span>{' '}
+                <span className="font-mono text-[var(--text-secondary)]">
+                  {partners.mediaStorageStatus.driver} · {partners.mediaStorageStatus.encryption} ·{' '}
+                  {partners.mediaStorageStatus.s3ServerSideEncryption}
+                </span>
+              </div>
+              <span className="text-[11px] text-[var(--text-secondary)]">
+                Tenant playback served exclusively via short-lived HMAC-signed URLs (never partner URLs)
+              </span>
+            </div>
+          )}
+
+          {/* Voice Provider Registry Cards */}
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
             {partners.providers.map((p) => (
-              <div key={p.id} className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-[var(--text-primary)]">{p.displayName}</span>
+              <div key={p.id} className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[var(--text-primary)] truncate">{p.displayName}</span>
                   <StatusLabel label={p.status} />
                 </div>
                 <div className="font-mono text-[11px] text-[var(--text-secondary)]">
                   Code: {p.code} · {p.kind}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void runCapabilityCheck(p.code)}
-                  className="inline-flex items-center gap-1.5 text-[11px] font-medium hover:underline"
-                  style={{ color: 'var(--brand-primary)' }}
-                >
-                  <Activity className="h-3 w-3" />
-                  <span>Run Capability Check</span>
-                </button>
+                <div className="flex flex-wrap items-center gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => void runCapabilityCheck(p.code)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium hover:underline"
+                    style={{ color: 'var(--brand-primary)' }}
+                  >
+                    <Activity className="h-3 w-3" />
+                    <span>Health Check</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void runPartnerPoll(p.code)}
+                    className="text-[11px] font-medium hover:underline"
+                    style={{ color: 'var(--brand-accent)' }}
+                  >
+                    Poll Sync
+                  </button>
+                  {p.kind === 'external' && (
+                    <select
+                      value={p.status}
+                      onChange={(e) => void handleUpdatePartnerStatus(p.code, e.target.value)}
+                      aria-label={`Status for ${p.code}`}
+                      className="ml-auto rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px]"
+                    >
+                      <option value="active">active</option>
+                      <option value="sandbox">sandbox</option>
+                      <option value="stub">stub</option>
+                    </select>
+                  )}
+                </div>
               </div>
             ))}
           </div>
@@ -1179,100 +1708,432 @@ export const AdminConsoleView: React.FC = () => {
             </div>
           )}
 
-          <form
-            onSubmit={(e) => void handleSaveMapping(e)}
-            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4"
-          >
-            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
-              <Cpu className="h-4 w-4" style={{ color: 'var(--brand-accent)' }} />
-              <span>Per-Project Partner &amp; Modular Voicebot Driver Assignment</span>
-            </div>
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)] mb-1">Tenant</label>
-                <select
-                  value={mapForm.tenantId}
-                  onChange={(e) => setMapForm({ ...mapForm, tenantId: Number(e.target.value) })}
-                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
-                >
-                  {tenants.map((t) => (
-                    <option key={t.id} value={t.id}>{t.name}</option>
-                  ))}
-                </select>
+          {/* Register New Partner Adapter + Assign Tenant Mapping & Encrypted Credentials */}
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+            <form
+              onSubmit={(e) => void handleSaveMapping(e)}
+              className="lg:col-span-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4"
+            >
+              <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+                <Cpu className="h-4 w-4" style={{ color: 'var(--brand-accent)' }} />
+                <span>Per-Tenant Partner Mapping, Native Engine Drivers &amp; Encrypted Credentials</span>
               </div>
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)] mb-1">Voice Provider Adapter</label>
-                <select
-                  value={mapForm.providerCode}
-                  onChange={(e) => setMapForm({ ...mapForm, providerCode: e.target.value })}
-                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
-                >
-                  {partners.providers.map((p) => (
-                    <option key={p.code} value={p.code}>{p.displayName}</option>
-                  ))}
-                </select>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                <div>
+                  <label className="block text-xs text-[var(--text-secondary)] mb-1">Tenant</label>
+                  <select
+                    value={mapForm.tenantId}
+                    onChange={(e) => setMapForm({ ...mapForm, tenantId: Number(e.target.value) })}
+                    className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                  >
+                    {tenants.map((t) => (
+                      <option key={t.id} value={t.id}>{t.name}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-[var(--text-secondary)] mb-1">Voice Provider Adapter</label>
+                  <select
+                    value={mapForm.providerCode}
+                    onChange={(e) => setMapForm({ ...mapForm, providerCode: e.target.value })}
+                    className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                  >
+                    {partners.providers.map((p) => (
+                      <option key={p.code} value={p.code}>{p.displayName}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-[var(--text-secondary)] mb-1">Rate Limit (req/s)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={mapForm.rateLimitPerSec}
+                    onChange={(e) => setMapForm({ ...mapForm, rateLimitPerSec: Number(e.target.value) })}
+                    className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs text-[var(--text-secondary)] mb-1">STT Driver</label>
+                  <select
+                    value={mapForm.sttDriver}
+                    onChange={(e) => setMapForm({ ...mapForm, sttDriver: e.target.value })}
+                    className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                  >
+                    {partners.driverCatalog.stt.map((d) => (
+                      <option key={d.code} value={d.code}>{d.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-[var(--text-secondary)] mb-1">LLM Driver</label>
+                  <select
+                    value={mapForm.llmDriver}
+                    onChange={(e) => setMapForm({ ...mapForm, llmDriver: e.target.value })}
+                    className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                  >
+                    {partners.driverCatalog.llm.map((d) => (
+                      <option key={d.code} value={d.code}>{d.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-[var(--text-secondary)] mb-1">TTS Voice Driver</label>
+                  <select
+                    value={mapForm.ttsDriver}
+                    onChange={(e) => setMapForm({ ...mapForm, ttsDriver: e.target.value })}
+                    className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                  >
+                    {partners.driverCatalog.tts.map((d) => (
+                      <option key={d.code} value={d.code}>{d.label}</option>
+                    ))}
+                  </select>
+                </div>
               </div>
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)] mb-1">STT Driver</label>
-                <select
-                  value={mapForm.sttDriver}
-                  onChange={(e) => setMapForm({ ...mapForm, sttDriver: e.target.value })}
-                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
-                >
-                  {partners.driverCatalog.stt.map((d) => (
-                    <option key={d.code} value={d.code}>{d.label}</option>
-                  ))}
-                </select>
+
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-3 border-t border-[var(--border-subtle)] pt-3">
+                <div>
+                  <label className="block text-[11px] text-[var(--text-secondary)] mb-1">
+                    Partner Base URL (HTTPS, optional)
+                  </label>
+                  <input
+                    value={mapForm.baseUrl}
+                    onChange={(e) => setMapForm({ ...mapForm, baseUrl: e.target.value })}
+                    placeholder="https://api.partner.example/v1"
+                    className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[var(--text-secondary)] mb-1">
+                    API Key (AES-256-GCM Encrypted)
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={mapForm.apiKey}
+                    onChange={(e) => setMapForm({ ...mapForm, apiKey: e.target.value })}
+                    placeholder="Leave blank to keep stored key"
+                    className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-[var(--text-secondary)] mb-1">
+                    Webhook HMAC Secret
+                  </label>
+                  <input
+                    type="password"
+                    autoComplete="new-password"
+                    value={mapForm.webhookSecret}
+                    onChange={(e) => setMapForm({ ...mapForm, webhookSecret: e.target.value })}
+                    placeholder="Leave blank to keep stored secret"
+                    className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-1.5 font-mono text-xs"
+                  />
+                </div>
               </div>
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)] mb-1">LLM Driver</label>
-                <select
-                  value={mapForm.llmDriver}
-                  onChange={(e) => setMapForm({ ...mapForm, llmDriver: e.target.value })}
-                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
-                >
-                  {partners.driverCatalog.llm.map((d) => (
-                    <option key={d.code} value={d.code}>{d.label}</option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs text-[var(--text-secondary)] mb-1">TTS Voice Driver</label>
-                <select
-                  value={mapForm.ttsDriver}
-                  onChange={(e) => setMapForm({ ...mapForm, ttsDriver: e.target.value })}
-                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
-                >
-                  {partners.driverCatalog.tts.map((d) => (
-                    <option key={d.code} value={d.code}>{d.label}</option>
-                  ))}
-                </select>
-              </div>
-              <div className="flex items-end">
+
+              <div className="flex items-center justify-between gap-3 pt-1">
+                <div className="text-[11px] text-[var(--text-secondary)]">
+                  Secrets are encrypted at rest and never returned in API responses.
+                </div>
                 <button
                   type="submit"
-                  className="w-full rounded-md px-3 py-2 text-xs font-medium text-white"
+                  className="rounded-md px-4 py-2 text-xs font-medium text-white shrink-0"
                   style={{ backgroundColor: 'var(--brand-primary)' }}
                 >
-                  Assign Pipeline Drivers
+                  Save Mapping &amp; Drivers
                 </button>
               </div>
-            </div>
+            </form>
 
-            <div className="border-t border-[var(--border-subtle)] pt-3">
-              <div className="text-xs font-semibold text-[var(--text-primary)] mb-2">Active Opaque Webhook Routes</div>
-              <div className="space-y-1.5">
-                {partners.mappings.map((m) => (
-                  <div key={m.id} className="flex flex-wrap items-center justify-between text-xs">
-                    <span className="font-medium text-[var(--text-primary)]">{m.tenantName}</span>
-                    <span className="font-mono text-[11px] text-[var(--text-secondary)]">
-                      /api/webhooks/v1/{m.opaqueWebhookToken} · {m.engineConfigJson?.llmDriver || 'default'} / {m.engineConfigJson?.ttsDriver || 'default'}
-                    </span>
+            <form
+              onSubmit={(e) => void handleRegisterPartner(e)}
+              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3 h-fit"
+            >
+              <div className="text-sm font-semibold text-[var(--text-primary)]">Register External Partner</div>
+              <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                Add a partner behind the unified adapter contract. Newly added codes are scrubbed from all tenant outputs.
+              </p>
+              <input
+                required
+                value={newPartner.code}
+                onChange={(e) => setNewPartner({ ...newPartner, code: e.target.value })}
+                placeholder="partner_code (snake_case)"
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs"
+              />
+              <input
+                required
+                value={newPartner.displayName}
+                onChange={(e) => setNewPartner({ ...newPartner, displayName: e.target.value })}
+                placeholder="Display Name (Admin-only)"
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+              />
+              <select
+                value={newPartner.status}
+                onChange={(e) => setNewPartner({ ...newPartner, status: e.target.value as 'stub' | 'sandbox' | 'active' })}
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+              >
+                <option value="stub">Stub Adapter</option>
+                <option value="sandbox">Sandbox Mode</option>
+                <option value="active">Active Production</option>
+              </select>
+              <button
+                type="submit"
+                className="w-full rounded-md px-3 py-2 text-xs font-medium text-white"
+                style={{ backgroundColor: 'var(--brand-accent)' }}
+              >
+                Register Partner Adapter
+              </button>
+            </form>
+          </div>
+
+          {/* Active Tenant Mappings & Opaque Webhooks Table */}
+          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+            <div className="border-b border-[var(--border-subtle)] px-5 py-3 text-xs font-semibold text-[var(--text-primary)]">
+              Tenant Provider Bindings &amp; Opaque Webhook Ingress Routes
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                  <tr>
+                    <th className="px-4 py-2 font-medium">Tenant</th>
+                    <th className="px-4 py-2 font-medium">Assigned Adapter</th>
+                    <th className="px-4 py-2 font-medium">Engine Profile</th>
+                    <th className="px-4 py-2 font-medium">Encrypted Credentials</th>
+                    <th className="px-4 py-2 font-medium">Opaque Webhook URL</th>
+                    <th className="px-4 py-2 font-medium">Health</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-subtle)]">
+                  {partners.mappings.map((m) => (
+                    <tr key={m.id}>
+                      <td className="px-4 py-2.5 font-medium text-[var(--text-primary)]">{m.tenantName}</td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-[var(--text-primary)]">
+                        {m.providerName} ({m.providerCode})
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                        {m.engineConfigJson?.sttDriver || 'default'} / {m.engineConfigJson?.llmDriver || 'default'} /{' '}
+                        {m.engineConfigJson?.ttsDriver || 'default'} · {m.rateLimitPerSec}/s
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                        {m.credentialsSummary?.configured
+                          ? Object.entries(m.credentialsSummary.maskedHints || {})
+                              .map(([k, v]) => `${k}: ${v}`)
+                              .join(' · ')
+                          : 'Sandbox / Managed'}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
+                        /api/webhooks/v1/{m.opaqueWebhookToken}
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <StatusLabel label={m.lastHealthStatus || 'unchecked'} />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Native Voicebot Compute Cost & Platform Margin Tracker */}
+          {partners.nativeMarginSummary && (
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+              <div className="border-b border-[var(--border-subtle)] px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs font-semibold text-[var(--text-primary)]">
+                  Native Voicebot Internal Compute &amp; Margin Telemetry (Super Admin Only)
+                </div>
+                <div className="font-mono text-[11px] tabular-nums text-[var(--text-secondary)]">
+                  STT: Rs {partners.nativeMarginSummary.breakdown.sttInr.toFixed(2)} · LLM: Rs{' '}
+                  {partners.nativeMarginSummary.breakdown.llmInr.toFixed(2)} · TTS: Rs{' '}
+                  {partners.nativeMarginSummary.breakdown.ttsInr.toFixed(2)} · Tel: Rs{' '}
+                  {partners.nativeMarginSummary.breakdown.telephonyInr.toFixed(2)}
+                </div>
+              </div>
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-4 p-4 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40">
+                <div>
+                  <div className="text-[11px] text-[var(--text-secondary)]">Native Calls Tracked</div>
+                  <div className="mt-0.5 text-lg font-semibold font-mono tabular-nums text-[var(--text-primary)]">
+                    {partners.nativeMarginSummary.totalNativeCalls}
                   </div>
-                ))}
+                </div>
+                <div>
+                  <div className="text-[11px] text-[var(--text-secondary)]">Tenant Revenue</div>
+                  <div className="mt-0.5 text-lg font-semibold font-mono tabular-nums text-[var(--text-primary)]">
+                    Rs {partners.nativeMarginSummary.totalRevenueInr.toFixed(2)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-[var(--text-secondary)]">Internal Compute + Tel COGS</div>
+                  <div className="mt-0.5 text-lg font-semibold font-mono tabular-nums text-[var(--text-primary)]">
+                    Rs {partners.nativeMarginSummary.totalInternalCostInr.toFixed(2)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-[var(--text-secondary)]">Net Platform Margin</div>
+                  <div className="mt-0.5 text-lg font-semibold font-mono tabular-nums" style={{ color: 'var(--brand-accent)' }}>
+                    Rs {partners.nativeMarginSummary.totalMarginInr.toFixed(2)}
+                  </div>
+                </div>
+              </div>
+              {partners.nativeMarginSummary.recentCalls.length > 0 && (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                      <tr>
+                        <th className="px-4 py-2 font-medium">Call / Tenant</th>
+                        <th className="px-4 py-2 font-medium">Pipeline Drivers</th>
+                        <th className="px-4 py-2 font-medium text-right">Tokens / Chars</th>
+                        <th className="px-4 py-2 font-medium text-right">Billed (INR)</th>
+                        <th className="px-4 py-2 font-medium text-right">COGS (INR)</th>
+                        <th className="px-4 py-2 font-medium text-right">Margin (INR)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-subtle)]">
+                      {partners.nativeMarginSummary.recentCalls.slice(0, 6).map((c) => {
+                        const meta = (c.costMetadata || {}) as Record<string, unknown>;
+                        return (
+                          <tr key={c.id}>
+                            <td className="px-4 py-2">
+                              <span className="font-mono text-[var(--text-primary)]">FC-{c.id}</span> ·{' '}
+                              <span className="text-[var(--text-secondary)]">{c.tenantName}</span>
+                            </td>
+                            <td className="px-4 py-2 font-mono text-[11px] text-[var(--text-secondary)]">
+                              {String(meta.sttDriver || 'gemini')} / {String(meta.llmDriver || 'gemini')} /{' '}
+                              {String(meta.ttsDriver || 'gemini')}
+                            </td>
+                            <td className="px-4 py-2 text-right font-mono tabular-nums text-[11px] text-[var(--text-secondary)]">
+                              {Number(meta.inputTokens || 0) + Number(meta.outputTokens || 0)} tok ·{' '}
+                              {Number(meta.ttsCharacters || 0)} ch
+                            </td>
+                            <td className="px-4 py-2 text-right font-mono tabular-nums">
+                              Rs {Number(c.tenantChargeInr).toFixed(2)}
+                            </td>
+                            <td className="px-4 py-2 text-right font-mono tabular-nums text-[var(--text-secondary)]">
+                              Rs {Number(c.internalCostInr).toFixed(4)}
+                            </td>
+                            <td className="px-4 py-2 text-right font-mono tabular-nums font-medium">
+                              Rs {Number(c.marginInr).toFixed(2)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Normalized Provider Mapping Table Viewer + Sync Health & Error Logs */}
+          <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+            {partners.mappingSpecs && (
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+                <div className="border-b border-[var(--border-subtle)] px-5 py-3 flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">
+                    Normalized Status, Outcome &amp; Field Mapping Table
+                  </span>
+                  <select
+                    value={selectedMappingSpec}
+                    onChange={(e) => setSelectedMappingSpec(e.target.value)}
+                    className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-1 font-mono text-[11px]"
+                  >
+                    {Object.keys(partners.mappingSpecs).map((code) => (
+                      <option key={code} value={code}>{code}</option>
+                    ))}
+                  </select>
+                </div>
+                {partners.mappingSpecs[selectedMappingSpec] && (
+                  <div className="p-4 space-y-3 text-xs">
+                    <div>
+                      <div className="text-[11px] font-semibold text-[var(--text-secondary)] mb-1">
+                        Provider Status → Internal Call Status
+                      </div>
+                      <div className="grid grid-cols-2 gap-1 font-mono text-[11px]">
+                        {Object.entries(partners.mappingSpecs[selectedMappingSpec].statusMap).map(([k, v]) => (
+                          <div key={k} className="rounded bg-[var(--bg-subtle)] px-2 py-1">
+                            {k} → <span className="text-[var(--text-primary)]">{v}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] font-semibold text-[var(--text-secondary)] mb-1">
+                        Provider Outcome → Tenant Disposition
+                      </div>
+                      <div className="grid grid-cols-2 gap-1 font-mono text-[11px]">
+                        {Object.entries(partners.mappingSpecs[selectedMappingSpec].outcomeMap).map(([k, v]) => (
+                          <div key={k} className="rounded bg-[var(--bg-subtle)] px-2 py-1">
+                            {k} → <span className="text-[var(--text-primary)]">{v}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] font-semibold text-[var(--text-secondary)] mb-1">
+                        Extracted Field Key Normalization
+                      </div>
+                      <div className="grid grid-cols-2 gap-1 font-mono text-[11px]">
+                        {Object.entries(partners.mappingSpecs[selectedMappingSpec].extractedFieldMap).map(([k, v]) => (
+                          <div key={k} className="rounded bg-[var(--bg-subtle)] px-2 py-1">
+                            {k} → <span className="text-[var(--text-primary)]">{v}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+              <div className="border-b border-[var(--border-subtle)] px-5 py-3 text-xs font-semibold text-[var(--text-primary)]">
+                Provider Sync Health, Webhooks &amp; Polling Telemetry
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                    <tr>
+                      <th className="px-4 py-2 font-medium">Time (IST)</th>
+                      <th className="px-4 py-2 font-medium">Provider / Op</th>
+                      <th className="px-4 py-2 font-medium">Status</th>
+                      <th className="px-4 py-2 font-medium text-right">Latency / Synced</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-subtle)]">
+                    {(partners.syncLogs || []).slice(0, 10).map((log) => (
+                      <tr key={log.id}>
+                        <td className="px-4 py-2 font-mono text-[11px] text-[var(--text-secondary)] whitespace-nowrap">
+                          {formatDateTimeIst(log.createdAt)}
+                        </td>
+                        <td className="px-4 py-2">
+                          <div className="font-mono text-[11px] font-medium text-[var(--text-primary)]">
+                            {log.providerCode} · {log.operation}
+                          </div>
+                          <div className="text-[10px] text-[var(--text-secondary)]">
+                            {log.tenantName}
+                            {log.errorMessage ? ` · ${log.errorMessage}` : ''}
+                          </div>
+                        </td>
+                        <td className="px-4 py-2">
+                          <StatusLabel label={log.status} />
+                        </td>
+                        <td className="px-4 py-2 text-right font-mono tabular-nums text-[11px] text-[var(--text-secondary)]">
+                          {log.latencyMs}ms · {log.syncedCount}
+                        </td>
+                      </tr>
+                    ))}
+                    {(!partners.syncLogs || partners.syncLogs.length === 0) && (
+                      <tr>
+                        <td colSpan={4} className="px-4 py-4 text-center text-xs text-[var(--text-secondary)]">
+                          Run a Health Check or Poll Sync above to populate telemetry logs.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
               </div>
             </div>
-          </form>
+          </div>
         </div>
       )}
 
@@ -1534,43 +2395,118 @@ export const AdminConsoleView: React.FC = () => {
       )}
 
       {subTab === 'dlq' && (
-        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
-          <div className="border-b border-[var(--border-subtle)] px-5 py-3 flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
-            <AlertTriangle className="h-4 w-4 text-[var(--status-warning-text)]" />
-            <span>Dead Letter Queue Events</span>
-          </div>
-          <div className="divide-y divide-[var(--border-subtle)]">
-            {dlq.map((d) => (
-              <div key={d.id} className="px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-                <div>
-                  <div className="font-mono font-semibold text-[var(--text-primary)]">
-                    [{d.queueName}] · Attempts: {d.attempts}
-                  </div>
-                  <div className="mt-0.5 text-[var(--text-secondary)]">{d.errorMessage}</div>
+        <div className="space-y-6">
+          {queueMetrics && (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                <div className="text-xs text-[var(--text-secondary)]">Queue Runtime</div>
+                <div className="mt-1.5 text-sm font-semibold font-mono text-[var(--text-primary)]">
+                  {queueMetrics.runtime.backend === 'bullmq' ? 'Redis / BullMQ' : 'PostgreSQL Worker'}
                 </div>
-                <div className="flex items-center gap-2">
-                  <StatusLabel label={d.status} />
-                  {d.status === 'open' && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => void handleDlqAction(d.id, 'replayed')}
-                        className="rounded border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)]"
-                      >
-                        Replay
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleDlqAction(d.id, 'dismissed')}
-                        className="rounded border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)]"
-                      >
-                        Dismiss
-                      </button>
-                    </>
-                  )}
+                <div className="mt-1 text-[11px] font-mono text-[var(--text-secondary)] truncate">
+                  {queueMetrics.runtime.queueName}
                 </div>
               </div>
-            ))}
+
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                <div className="text-xs text-[var(--text-secondary)]">Outbound Dial Queue</div>
+                <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-[var(--text-primary)]">
+                  {(queueMetrics.campaignDispatch.queued || 0) +
+                    (queueMetrics.campaignDispatch.dialing || 0) +
+                    (queueMetrics.campaignDispatch.retry_wait || 0)}
+                </div>
+                <div className="mt-0.5 text-[11px] font-mono tabular-nums text-[var(--text-secondary)]">
+                  {queueMetrics.campaignDispatch.queued || 0} queued · {queueMetrics.campaignDispatch.retry_wait || 0} retry
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                <div className="text-xs text-[var(--text-secondary)]">Lead Import Jobs</div>
+                <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-[var(--text-primary)]">
+                  {(queueMetrics.leadImports.queued || 0) + (queueMetrics.leadImports.processing || 0)}
+                </div>
+                <div className="mt-0.5 text-[11px] font-mono tabular-nums text-[var(--text-secondary)]">
+                  {queueMetrics.leadImports.completed || 0} done · {queueMetrics.leadImports.failed || 0} failed
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                <div className="text-xs text-[var(--text-secondary)]">Streamed Exports &amp; Reclass</div>
+                <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-[var(--text-primary)]">
+                  {(queueMetrics.exports.queued || 0) +
+                    (queueMetrics.exports.processing || 0) +
+                    (queueMetrics.dispositionReclass.queued || 0) +
+                    (queueMetrics.dispositionReclass.processing || 0)}
+                </div>
+                <div className="mt-0.5 text-[11px] font-mono tabular-nums text-[var(--text-secondary)]">
+                  {queueMetrics.exports.completed || 0} exports · {queueMetrics.dispositionReclass.completed || 0} reclass
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                <div className="text-xs text-[var(--text-secondary)]">Open DLQ Events</div>
+                <div className="mt-1.5 text-2xl font-semibold font-mono tabular-nums text-[var(--text-primary)]">
+                  {queueMetrics.dlq.open || 0}
+                </div>
+                <div className="mt-0.5 text-[11px] font-mono tabular-nums text-[var(--text-secondary)]">
+                  {queueMetrics.dlq.replayed || 0} replayed · {queueMetrics.dlq.dismissed || 0} dismissed
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+            <div className="border-b border-[var(--border-subtle)] px-5 py-3 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+                <AlertTriangle className="h-4 w-4 text-[var(--status-warning-text)]" />
+                <span>Dead Letter Queue Events</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void load()}
+                className="rounded border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)]"
+              >
+                Refresh Queues
+              </button>
+            </div>
+            <div className="divide-y divide-[var(--border-subtle)]">
+              {dlq.length === 0 && (
+                <div className="px-5 py-6 text-xs text-[var(--text-secondary)]">
+                  No dead-letter queue events recorded.
+                </div>
+              )}
+              {dlq.map((d) => (
+                <div key={d.id} className="px-5 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div>
+                    <div className="font-mono font-semibold text-[var(--text-primary)]">
+                      [{d.queueName}] · Attempts: {d.attempts}
+                    </div>
+                    <div className="mt-0.5 text-[var(--text-secondary)]">{d.errorMessage}</div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <StatusLabel label={d.status} />
+                    {d.status === 'open' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleDlqAction(d.id, 'replayed')}
+                          className="rounded border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)]"
+                        >
+                          Replay
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDlqAction(d.id, 'dismissed')}
+                          className="rounded border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)]"
+                        >
+                          Dismiss
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         </div>
       )}

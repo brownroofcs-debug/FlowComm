@@ -426,6 +426,7 @@ export const leads = pgTable(
   (table) => [
     index('idx_leads_tenant_list').on(table.tenantId, table.listId),
     index('idx_leads_tenant_hash').on(table.tenantId, table.phoneHash),
+    index('idx_leads_tenant_status_flags').on(table.tenantId, table.status, table.dndFlag, table.optOutFlag),
   ]
 );
 
@@ -683,6 +684,7 @@ export const callLogs = pgTable(
     agentId: integer('agent_id')
       .references(() => agents.id)
       .notNull(),
+    providerId: integer('provider_id').references(() => voiceProviders.id),
     direction: text('direction').notNull().default('outbound'), // outbound | inbound | web_test
     leadName: text('lead_name').notNull().default('Prospect'),
     phoneE164Enc: text('phone_e164_enc').notNull(),
@@ -698,12 +700,15 @@ export const callLogs = pgTable(
     transcriptEnc: text('transcript_enc').notNull().default(''),
     recordingAudioBase64: text('recording_audio_base64'), // Platform-stored media for preview/signed access
     recordingMime: text('recording_mime').default('audio/wav'),
+    recordingStorageKey: text('recording_storage_key'),
+    transcriptStorageKey: text('transcript_storage_key'),
     isTestCall: boolean('is_test_call').notNull().default(false),
     externalCallRef: text('external_call_ref'), // Server-side only, never leaked to tenant
     tenantChargeInr: numeric('tenant_charge_inr', { precision: 10, scale: 4 }).notNull().default('0.0000'),
     gstInr: numeric('gst_inr', { precision: 10, scale: 4 }).notNull().default('0.0000'),
     internalCostInr: numeric('internal_cost_inr', { precision: 10, scale: 4 }).notNull().default('0.0000'),
     marginInr: numeric('margin_inr', { precision: 10, scale: 4 }).notNull().default('0.0000'),
+    costMetadataJson: jsonb('cost_metadata_json').$type<Record<string, unknown>>().notNull().default({}),
     startedAt: timestamp('started_at', { withTimezone: true }).defaultNow().notNull(),
     endedAt: timestamp('ended_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -711,6 +716,9 @@ export const callLogs = pgTable(
   (table) => [
     index('idx_calls_tenant_created').on(table.tenantId, table.createdAt),
     index('idx_calls_tenant_campaign').on(table.tenantId, table.campaignId),
+    index('idx_calls_tenant_test_started').on(table.tenantId, table.isTestCall, table.startedAt),
+    index('idx_calls_tenant_status_started').on(table.tenantId, table.status, table.startedAt),
+    index('idx_calls_tenant_disp_started').on(table.tenantId, table.disposition, table.startedAt),
   ]
 );
 
@@ -723,17 +731,47 @@ export const savedReports = pgTable(
       .references(() => tenants.id, { onDelete: 'cascade' })
       .notNull(),
     name: text('name').notNull(),
+    description: text('description').notNull().default(''),
     configJson: jsonb('config_json').$type<Record<string, unknown>>().notNull().default({}),
     scheduleFrequency: text('schedule_frequency').notNull().default('manual'), // manual | daily | weekly | monthly
     recipientEmailsJson: jsonb('recipient_emails_json').$type<string[]>().notNull().default([]),
+    sharedUserIdsJson: jsonb('shared_user_ids_json').$type<number[]>().notNull().default([]),
     shareToken: text('share_token').notNull().unique(),
+    lastDeliveredAt: timestamp('last_delivered_at', { withTimezone: true }),
+    nextRunAt: timestamp('next_run_at', { withTimezone: true }),
     createdByUserId: integer('created_by_user_id').references(() => users.id),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [index('idx_sr_tenant_id').on(table.tenantId)]
 );
 
-// 18. Export Jobs (Branded XLSX/CSV/PDF)
+// 17b. Scheduled Report Delivery Log
+export const reportDeliveries = pgTable(
+  'report_deliveries',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .references(() => tenants.id, { onDelete: 'cascade' })
+      .notNull(),
+    reportId: integer('report_id')
+      .references(() => savedReports.id, { onDelete: 'cascade' })
+      .notNull(),
+    frequency: text('frequency').notNull().default('manual'),
+    recipientEmailsJson: jsonb('recipient_emails_json').$type<string[]>().notNull().default([]),
+    rowCount: integer('row_count').notNull().default(0),
+    status: text('status').notNull().default('delivered'), // queued | delivered | failed
+    summaryText: text('summary_text').notNull().default(''),
+    deliveredAt: timestamp('delivered_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_rd_tenant_report').on(table.tenantId, table.reportId),
+    index('idx_rd_tenant_delivered').on(table.tenantId, table.deliveredAt),
+  ]
+);
+
+// 18. Export Jobs (Streamed Branded XLSX/CSV/PDF up to 1L+ rows)
 export const exportJobs = pgTable(
   'export_jobs',
   {
@@ -742,14 +780,56 @@ export const exportJobs = pgTable(
       .references(() => tenants.id, { onDelete: 'cascade' })
       .notNull(),
     format: text('format').notNull().default('xlsx'), // xlsx | csv | pdf
-    status: text('status').notNull().default('completed'),
+    status: text('status').notNull().default('completed'), // queued | processing | completed | failed
     filename: text('filename').notNull(),
     rowCount: integer('row_count').notNull().default(0),
+    totalRows: integer('total_rows').notNull().default(0),
+    processedRows: integer('processed_rows').notNull().default(0),
+    filtersJson: jsonb('filters_json').$type<Record<string, unknown>>().notNull().default({}),
+    columnsJson: jsonb('columns_json').$type<string[]>().notNull().default([]),
+    storageKey: text('storage_key'),
+    errorMessage: text('error_message').notNull().default(''),
     createdByUserId: integer('created_by_user_id').references(() => users.id),
+    completedAt: timestamp('completed_at', { withTimezone: true }),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [index('idx_ej_tenant_id').on(table.tenantId)]
+  (table) => [
+    index('idx_ej_tenant_id').on(table.tenantId),
+    index('idx_ej_tenant_created').on(table.tenantId, table.createdAt),
+  ]
+);
+
+// 18b. Monthly Billing Statements (Per-Tenant Ledger + Super Admin Margin Snapshots)
+export const billingStatements = pgTable(
+  'billing_statements',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .references(() => tenants.id, { onDelete: 'cascade' })
+      .notNull(),
+    periodMonth: text('period_month').notNull(), // YYYY-MM
+    statementNumber: text('statement_number').notNull().unique(),
+    totalCalls: integer('total_calls').notNull().default(0),
+    connectedCalls: integer('connected_calls').notNull().default(0),
+    totalBillableSec: integer('total_billable_sec').notNull().default(0),
+    ratePerMinuteInr: numeric('rate_per_minute_inr', { precision: 10, scale: 4 }).notNull().default('3.3000'),
+    billingPulseSec: integer('billing_pulse_sec').notNull().default(1),
+    telephonyChargeInr: numeric('telephony_charge_inr', { precision: 12, scale: 4 }).notNull().default('0.0000'),
+    messagingChargeInr: numeric('messaging_charge_inr', { precision: 12, scale: 4 }).notNull().default('0.0000'),
+    gstPercent: numeric('gst_percent', { precision: 5, scale: 2 }).notNull().default('18.00'),
+    gstInr: numeric('gst_inr', { precision: 12, scale: 4 }).notNull().default('0.0000'),
+    totalPayableInr: numeric('total_payable_inr', { precision: 12, scale: 4 }).notNull().default('0.0000'),
+    internalCostInr: numeric('internal_cost_inr', { precision: 12, scale: 4 }).notNull().default('0.0000'),
+    marginInr: numeric('margin_inr', { precision: 12, scale: 4 }).notNull().default('0.0000'),
+    status: text('status').notNull().default('open'), // open | finalized | paid
+    generatedAt: timestamp('generated_at', { withTimezone: true }).defaultNow().notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_bs_tenant_period').on(table.tenantId, table.periodMonth),
+    index('idx_bs_tenant_id').on(table.tenantId),
+  ]
 );
 
 // 19. Immutable Audit Logs (CERT-In 180+ day retention, hash-chained)
@@ -792,5 +872,28 @@ export const deadLetterEvents = pgTable(
     status: text('status').notNull().default('open'), // open | replayed | dismissed
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
-  (table) => [index('idx_dlq_status').on(table.status)]
+  (table) => [
+    index('idx_dlq_status').on(table.status),
+    index('idx_dlq_tenant_status_created').on(table.tenantId, table.status, table.createdAt),
+  ]
+);
+
+// 21. Provider Sync & Health Telemetry (RESTRICTED: Super/Platform Admin ONLY)
+export const providerSyncLogs = pgTable(
+  'provider_sync_logs',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id').references(() => tenants.id, { onDelete: 'cascade' }),
+    providerId: integer('provider_id')
+      .references(() => voiceProviders.id, { onDelete: 'cascade' })
+      .notNull(),
+    operation: text('operation').notNull(), // capability_check | poll_calls | webhook | agent_sync | dial_dispatch
+    status: text('status').notNull().default('ok'), // ok | error | degraded
+    latencyMs: integer('latency_ms').notNull().default(0),
+    syncedCount: integer('synced_count').notNull().default(0),
+    errorMessage: text('error_message').notNull().default(''),
+    detailsJson: jsonb('details_json').$type<Record<string, unknown>>().notNull().default({}),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('idx_psl_provider_created').on(table.providerId, table.createdAt)]
 );

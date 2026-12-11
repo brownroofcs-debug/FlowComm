@@ -1,5 +1,6 @@
 import { Queue, Worker, type JobsOptions } from 'bullmq';
 import Redis from 'ioredis';
+import { logError } from './logger.ts';
 
 export interface DialDispatchJobPayload {
   tenantId: number;
@@ -44,7 +45,7 @@ function getRedisConnection(): Redis | null {
       lazyConnect: true,
     });
     redisConn.on('error', (err) => {
-      console.error('Queue Redis connection warning:', err.message);
+      logError('queue_redis_warning', err);
     });
   }
   return redisConn;
@@ -70,7 +71,7 @@ export function registerDialJobProcessor(fn: (payload: DialDispatchJobPayload) =
     }
   );
   bullWorker.on('error', (err) => {
-    console.error('BullMQ worker error:', err.message);
+    logError('bullmq_worker_error', err);
   });
 }
 

@@ -3,6 +3,7 @@ import { desc } from 'drizzle-orm';
 import { db } from '../../db/index.ts';
 import { auditLogs } from '../../db/schema.ts';
 import type { AuthedRequest } from '../middleware/auth.ts';
+import { logError } from './logger.ts';
 
 const REDACTED_KEYS = [
   'password',
@@ -106,7 +107,7 @@ export async function recordAuditLog(params: {
       prevHash: baseHash,
     });
   } catch (err) {
-    console.error('Audit log write failed:', err);
+    logError('audit_log_write_failed', err);
   }
 }
 

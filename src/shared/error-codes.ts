@@ -25,7 +25,7 @@ const TENANT_SAFE_MESSAGES: Record<BrandedErrorCode, string> = {
   FC_INTERNAL_ERROR: 'An unexpected Flow Comm service error occurred. Please try again.',
 };
 
-const PARTNER_LEAK_TERMS = [
+export const PARTNER_LEAK_TERMS = [
   'claritel',
   'voxket',
   'aurexion',
@@ -33,10 +33,26 @@ const PARTNER_LEAK_TERMS = [
   'murf',
   'openai',
   'elevenlabs',
+  'deepgram',
   'plivo',
   'exotel',
   'twilio',
 ];
+
+const dynamicLeakTerms = new Set<string>();
+
+export function registerForbiddenWhiteLabelTerms(terms: string[]): void {
+  for (const term of terms) {
+    const clean = term.trim().toLowerCase();
+    if (clean.length >= 3 && !clean.includes('flow')) {
+      dynamicLeakTerms.add(clean);
+    }
+  }
+}
+
+export function getAllPartnerLeakTerms(): string[] {
+  return Array.from(new Set([...PARTNER_LEAK_TERMS, ...dynamicLeakTerms]));
+}
 
 /**
  * Sanitizes any upstream or internal error before it ever leaves an API route.
@@ -48,20 +64,33 @@ export function toWhiteLabelError(
 ): { code: BrandedErrorCode; error: string } {
   let msg = overrideSafeMessage || TENANT_SAFE_MESSAGES[code];
   const lower = msg.toLowerCase();
-  for (const term of PARTNER_LEAK_TERMS) {
-    if (lower.includes(term)) {
-      msg = TENANT_SAFE_MESSAGES[code];
-      break;
-    }
+  const terms = getAllPartnerLeakTerms();
+  if (terms.some((term) => lower.includes(term)) || /https?:\/\/[^\s]+/i.test(msg)) {
+    msg = TENANT_SAFE_MESSAGES[code];
   }
   return { code, error: msg };
 }
 
 export function sanitizeStringForWhiteLabel(input: string): string {
+  if (!input || typeof input !== 'string') return input;
   let sanitized = input;
-  for (const term of PARTNER_LEAK_TERMS) {
-    const regex = new RegExp(term, 'gi');
+
+  // 1. Scrub external partner URLs first
+  const urlTerms = getAllPartnerLeakTerms().map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  if (urlTerms) {
+    const partnerUrlRegex = new RegExp(`https?:\\/\\/[^\\s"'<>]*(?:${urlTerms})[^\\s"'<>]*`, 'gi');
+    sanitized = sanitized.replace(partnerUrlRegex, '[redacted-endpoint]');
+  }
+
+  // 2. Scrub partner external reference prefixes (clr_..., vx_..., aur_...)
+  sanitized = sanitized.replace(/\b(?:clr|vx|aur)_(?:sbx_|batch_|msg_|call_|sess_|agent_)?[a-z0-9_-]{3,}/gi, 'fc_ref_redacted');
+
+  // 3. Scrub partner names/codes
+  for (const term of getAllPartnerLeakTerms()) {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(escaped, 'gi');
     sanitized = sanitized.replace(regex, 'Flow Comm Voice Engine');
   }
+
   return sanitized;
 }
