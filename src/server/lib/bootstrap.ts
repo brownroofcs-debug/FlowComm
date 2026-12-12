@@ -29,6 +29,9 @@ import {
   voiceProviders,
 } from '../../db/schema.ts';
 import { PLATFORM_PERMISSIONS, PRESET_ROLE_DEFAULTS, TENANT_PERMISSIONS } from '../../shared/permissions.ts';
+import { registerForbiddenWhiteLabelTerms } from '../../shared/error-codes.ts';
+import { syncProviderMappingsFromDb } from '../adapters/mappings.ts';
+import { registerPartnerAdapter } from '../adapters/registry.ts';
 import { recordAuditLog } from './audit.ts';
 import { encryptField, hashPassword, hmacPhoneHash, maskPhoneNumber } from './crypto.ts';
 
@@ -707,9 +710,14 @@ async function ensurePhase1FoundationSeeded(): Promise<void> {
     await db.insert(permissions).values(p).onConflictDoNothing({ target: permissions.code });
   }
 
-  // 3. Mirror voice_providers into partners & tenant_partner_accounts
+  // 3. Mirror voice_providers into partners & tenant_partner_accounts and hydrate runtime adapters/mappings
   const providers = await db.select().from(voiceProviders);
+  syncProviderMappingsFromDb(providers);
   for (const vp of providers) {
+    if (vp.kind === 'external') {
+      registerPartnerAdapter(vp.code, vp.displayName);
+      registerForbiddenWhiteLabelTerms([vp.code, vp.displayName]);
+    }
     await db
       .insert(partners)
       .values({
@@ -717,6 +725,7 @@ async function ensurePhase1FoundationSeeded(): Promise<void> {
         displayName: vp.displayName,
         kind: vp.kind,
         capabilitiesJson: vp.capabilitiesJson,
+        mappingConfigJson: vp.mappingConfigJson,
         status: vp.status,
       })
       .onConflictDoNothing({ target: partners.code });

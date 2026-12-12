@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Download,
+  Edit3,
   FileSpreadsheet,
   FileText,
   Layers,
@@ -10,6 +11,8 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext.tsx';
 import { StatusLabel } from '../components/StatusBadge.tsx';
+import { EditDrawer } from '../components/EditDrawer.tsx';
+import { ConfirmActionModal } from '../components/ConfirmActionModal.tsx';
 import {
   formatDateDdMmmYyyy,
   formatDateTimeIst,
@@ -187,6 +190,24 @@ export const ReportsBillingView: React.FC = () => {
   const [exporting, setExporting] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+
+  const [editReportDrawer, setEditReportDrawer] = useState<{
+    id: number;
+    name: string;
+    description: string;
+    scheduleFrequency: 'manual' | 'daily' | 'weekly' | 'monthly';
+    recipientEmailsCsv: string;
+    sharedUserIds: number[];
+    syncBuilderConfig: boolean;
+  } | null>(null);
+  const [savingReportEdit, setSavingReportEdit] = useState(false);
+  const [reportEditErr, setReportEditErr] = useState<string | null>(null);
+
+  const [confirmReportDelete, setConfirmReportDelete] = useState<{
+    report: SavedReportItem;
+    busy: 'archive' | 'delete' | null;
+    error: string | null;
+  } | null>(null);
 
   const load = async () => {
     const [rRes, uRes] = await Promise.all([
@@ -382,9 +403,75 @@ export const ReportsBillingView: React.FC = () => {
     await load();
   };
 
-  const handleDeleteSavedReport = async (reportId: number) => {
-    await apiFetch(`/api/reports/${reportId}`, { method: 'DELETE' });
-    await load();
+  const openEditReportDrawer = (r: SavedReportItem) => {
+    setReportEditErr(null);
+    const freq: 'manual' | 'daily' | 'weekly' | 'monthly' =
+      r.scheduleFrequency === 'daily' || r.scheduleFrequency === 'weekly' || r.scheduleFrequency === 'monthly'
+        ? r.scheduleFrequency
+        : 'manual';
+    setEditReportDrawer({
+      id: r.id,
+      name: r.name,
+      description: r.description || '',
+      scheduleFrequency: freq,
+      recipientEmailsCsv: (r.recipientEmailsJson || []).join(', '),
+      sharedUserIds: [...(r.sharedUserIdsJson || [])],
+      syncBuilderConfig: false,
+    });
+  };
+
+  const handleSaveReportEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editReportDrawer) return;
+    setSavingReportEdit(true);
+    setReportEditErr(null);
+    try {
+      const payload: Record<string, unknown> = {
+        name: editReportDrawer.name.trim(),
+        description: editReportDrawer.description.trim(),
+        scheduleFrequency: editReportDrawer.scheduleFrequency,
+        recipientEmails: editReportDrawer.recipientEmailsCsv
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        sharedUserIds: editReportDrawer.sharedUserIds,
+      };
+      if (editReportDrawer.syncBuilderConfig) {
+        payload.config = {
+          columns: selectedColumns,
+          filters: currentFiltersPayload(),
+          groupBy,
+          sortBy,
+          sortDir,
+        };
+      }
+      await apiFetch(`/api/reports/${editReportDrawer.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      setNotice(`Saved report "${editReportDrawer.name.trim()}" updated.`);
+      setEditReportDrawer(null);
+      await load();
+    } catch (err) {
+      setReportEditErr(err instanceof Error ? err.message : 'Unable to save report settings.');
+    } finally {
+      setSavingReportEdit(false);
+    }
+  };
+
+  const handleConfirmDeleteSavedReport = async () => {
+    if (!confirmReportDelete) return;
+    setConfirmReportDelete((prev) => (prev ? { ...prev, busy: 'delete', error: null } : null));
+    try {
+      await apiFetch(`/api/reports/${confirmReportDelete.report.id}`, { method: 'DELETE' });
+      setNotice(`Deleted saved report "${confirmReportDelete.report.name}".`);
+      setConfirmReportDelete(null);
+      await load();
+    } catch (err) {
+      setConfirmReportDelete((prev) =>
+        prev ? { ...prev, busy: null, error: err instanceof Error ? err.message : 'Unable to delete saved report.' } : null
+      );
+    }
   };
 
   const toggleCol = (key: string) => {
@@ -878,6 +965,14 @@ export const ReportsBillingView: React.FC = () => {
                       <>
                         <button
                           type="button"
+                          onClick={() => openEditReportDrawer(r)}
+                          className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--brand-primary)] hover:bg-[var(--bg-subtle)] whitespace-nowrap shrink-0"
+                        >
+                          <Edit3 className="h-3 w-3" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => void handleDeliverNow(r.id)}
                           className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] whitespace-nowrap shrink-0"
                         >
@@ -886,7 +981,13 @@ export const ReportsBillingView: React.FC = () => {
                         </button>
                         <button
                           type="button"
-                          onClick={() => void handleDeleteSavedReport(r.id)}
+                          onClick={() =>
+                            setConfirmReportDelete({
+                              report: r,
+                              busy: null,
+                              error: null,
+                            })
+                          }
                           className="rounded p-1 text-[var(--status-danger-text)] hover:bg-[var(--bg-subtle)]"
                           title="Delete saved report"
                         >
@@ -963,6 +1064,124 @@ export const ReportsBillingView: React.FC = () => {
           </section>
         </div>
       </div>
+
+      <EditDrawer
+        open={Boolean(editReportDrawer)}
+        onClose={() => setEditReportDrawer(null)}
+        title={editReportDrawer ? `Edit Report — ${editReportDrawer.name}` : 'Edit Saved Report'}
+        subtitle="Update report metadata, scheduled email cadence, shared team access, or builder query."
+        submitLabel="Save Report Changes"
+        onSubmit={(e) => void handleSaveReportEdit(e)}
+        saving={savingReportEdit}
+        error={reportEditErr}
+      >
+        {editReportDrawer && (
+          <div className="space-y-4 text-xs">
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">Report Name</label>
+              <input
+                required
+                value={editReportDrawer.name}
+                onChange={(e) => setEditReportDrawer({ ...editReportDrawer, name: e.target.value })}
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+              />
+            </div>
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">Description / Note</label>
+              <input
+                value={editReportDrawer.description}
+                onChange={(e) => setEditReportDrawer({ ...editReportDrawer, description: e.target.value })}
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+              />
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Delivery Cadence</label>
+                <select
+                  value={editReportDrawer.scheduleFrequency}
+                  onChange={(e) =>
+                    setEditReportDrawer({
+                      ...editReportDrawer,
+                      scheduleFrequency: e.target.value as 'manual' | 'daily' | 'weekly' | 'monthly',
+                    })
+                  }
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                >
+                  <option value="manual">Manual On-Demand</option>
+                  <option value="daily">Daily (08:00 IST)</option>
+                  <option value="weekly">Weekly (Monday)</option>
+                  <option value="monthly">Monthly (1st)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Recipient Emails</label>
+                <input
+                  value={editReportDrawer.recipientEmailsCsv}
+                  onChange={(e) =>
+                    setEditReportDrawer({ ...editReportDrawer, recipientEmailsCsv: e.target.value })
+                  }
+                  placeholder="ops@company.in, cfo@company.in"
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                />
+              </div>
+            </div>
+
+            {shareTargets.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="font-medium text-[var(--text-secondary)]">Shared Team Members</div>
+                <div className="flex flex-wrap gap-2">
+                  {shareTargets.map((u) => {
+                    const checked = editReportDrawer.sharedUserIds.includes(u.id);
+                    return (
+                      <label
+                        key={u.id}
+                        className="inline-flex items-center gap-1.5 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-2 py-1 text-[11px] cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setEditReportDrawer({
+                              ...editReportDrawer,
+                              sharedUserIds: checked
+                                ? editReportDrawer.sharedUserIds.filter((id) => id !== u.id)
+                                : [...editReportDrawer.sharedUserIds, u.id],
+                            })
+                          }
+                        />
+                        <span>{u.name}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <label className="inline-flex items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/60 p-3 cursor-pointer w-full">
+              <input
+                type="checkbox"
+                checked={editReportDrawer.syncBuilderConfig}
+                onChange={(e) =>
+                  setEditReportDrawer({ ...editReportDrawer, syncBuilderConfig: e.target.checked })
+                }
+              />
+              <span>Overwrite saved columns, filters, and grouping from current Custom Report Builder</span>
+            </label>
+          </div>
+        )}
+      </EditDrawer>
+
+      <ConfirmActionModal
+        open={Boolean(confirmReportDelete)}
+        onClose={() => setConfirmReportDelete(null)}
+        title={confirmReportDelete ? `Delete Report "${confirmReportDelete.report.name}"` : 'Delete Saved Report'}
+        description="This permanently removes the saved report template and stops future scheduled email deliveries."
+        canArchive={false}
+        confirmDeleteLabel="Delete Report"
+        busyAction={confirmReportDelete?.busy || null}
+        error={confirmReportDelete?.error || null}
+        onConfirmDelete={() => void handleConfirmDeleteSavedReport()}
+      />
     </div>
   );
 };

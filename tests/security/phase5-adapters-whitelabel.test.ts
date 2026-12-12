@@ -752,4 +752,108 @@ describe('Phase 5: Unified Voice Adapters, Media Storage & White-Label Sanitizer
     // Dynamic adapter registry lookup works seamlessly
     assert.equal(getVoiceAdapter(`omnivoice_${runSuffix}`).code, `omnivoice_${runSuffix}`);
   });
+
+  it('supports editing partners, dependency guards before deletion, archiving, and core native_voicebot protection', async () => {
+    const partnerCode = `omnivoice_${runSuffix}`;
+
+    // Edit display name, status, and mapping rules
+    const patchRes = await reqApi(`/api/admin/partners/${partnerCode}`, {
+      method: 'PATCH',
+      token: superAdminToken,
+      body: {
+        displayName: `OmniVoice Pro ${runSuffix}`,
+        status: 'sandbox',
+        mappingConfig: {
+          outcomes: { booked_demo: 'Interested' },
+        },
+      },
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal((patchRes.data.provider as Record<string, unknown>).displayName, `OmniVoice Pro ${runSuffix}`);
+    assert.equal((patchRes.data.provider as Record<string, unknown>).status, 'sandbox');
+
+    // Bind tenantOtherId (which already owns an agent) to trigger dependency guard on delete
+    const bindRes = await reqApi('/api/admin/partners/mapping', {
+      method: 'POST',
+      token: superAdminToken,
+      body: {
+        tenantId: tenantOtherId,
+        providerCode: partnerCode,
+        rateLimitPerSec: 12,
+      },
+    });
+    assert.equal(bindRes.status, 200);
+
+    // Direct delete blocked with 409 FC_HAS_DEPENDENCIES (agents linked -> allowForceDelete=false)
+    const blockedDel = await reqApi(`/api/admin/partners/${partnerCode}`, {
+      method: 'DELETE',
+      token: superAdminToken,
+    });
+    assert.equal(blockedDel.status, 409);
+    assert.equal(blockedDel.data.code, 'FC_HAS_DEPENDENCIES');
+    assert.equal(blockedDel.data.canArchive, true);
+    assert.equal(blockedDel.data.allowForceDelete, false);
+
+    // Archiving preserves dependencies cleanly
+    const archiveRes = await reqApi(`/api/admin/partners/${partnerCode}?mode=archive`, {
+      method: 'DELETE',
+      token: superAdminToken,
+    });
+    assert.equal(archiveRes.status, 200);
+    assert.equal(archiveRes.data.archived, true);
+
+    // Register a binding-only partner (0 agents/calls) to verify ?force=true cleanup path
+    const tempCode = `temp_partner_${runSuffix}`;
+    const tempReg = await reqApi('/api/admin/partners', {
+      method: 'POST',
+      token: superAdminToken,
+      body: { code: tempCode, displayName: `Temp Partner ${runSuffix}`, status: 'stub' },
+    });
+    assert.equal(tempReg.status, 201);
+
+    const emptyTenantRes = await reqApi('/api/admin/tenants', {
+      method: 'POST',
+      token: superAdminToken,
+      body: {
+        name: `Temp Empty Tenant ${runSuffix}`,
+        slug: `temp-empty-${runSuffix}`,
+        brandTitle: `Temp Brand ${runSuffix}`,
+      },
+    });
+    assert.equal(emptyTenantRes.status, 201);
+    const emptyTenantId = Number((emptyTenantRes.data.tenant as Record<string, unknown>).id);
+    createdTenantIds.push(emptyTenantId);
+
+    const bindOnlyRes = await reqApi('/api/admin/partners/mapping', {
+      method: 'POST',
+      token: superAdminToken,
+      body: {
+        tenantId: emptyTenantId,
+        providerCode: tempCode,
+        rateLimitPerSec: 10,
+      },
+    });
+    assert.ok([200, 201].includes(bindOnlyRes.status));
+
+    const blockedBindingOnly = await reqApi(`/api/admin/partners/${tempCode}`, {
+      method: 'DELETE',
+      token: superAdminToken,
+    });
+    assert.equal(blockedBindingOnly.status, 409);
+    assert.equal(blockedBindingOnly.data.allowForceDelete, true);
+
+    const forceDelRes = await reqApi(`/api/admin/partners/${tempCode}?force=true`, {
+      method: 'DELETE',
+      token: superAdminToken,
+    });
+    assert.equal(forceDelRes.status, 200);
+    assert.equal(forceDelRes.data.deleted, true);
+
+    // Core native_voicebot cannot be deleted
+    const nativeDel = await reqApi('/api/admin/partners/native_voicebot', {
+      method: 'DELETE',
+      token: superAdminToken,
+    });
+    assert.equal(nativeDel.status, 400);
+  });
 });

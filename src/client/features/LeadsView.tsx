@@ -16,8 +16,10 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { useAuth } from '../context/AuthContext.tsx';
+import { ApiError, useAuth } from '../context/AuthContext.tsx';
 import { StatusLabel } from '../components/StatusBadge.tsx';
+import { EditDrawer } from '../components/EditDrawer.tsx';
+import { ConfirmActionModal, DependencyConflictState } from '../components/ConfirmActionModal.tsx';
 
 interface ValidationRules {
   minLength?: number;
@@ -153,12 +155,62 @@ export const LeadsView: React.FC = () => {
   const [bulkRemoveTag, setBulkRemoveTag] = useState('');
   const [bulkWorking, setBulkWorking] = useState(false);
 
-  // Inline single-lead edit modal
+  // Single-lead Edit & Create Drawer state
   const [editingLead, setEditingLead] = useState<LeadRow | null>(null);
   const [editLeadName, setEditLeadName] = useState('');
+  const [editLeadPhone, setEditLeadPhone] = useState('');
+  const [editLeadCountryCode, setEditLeadCountryCode] = useState('+91');
+  const [editLeadListId, setEditLeadListId] = useState<number>(0);
   const [editLeadTags, setEditLeadTags] = useState('');
-  const [editLeadStatus, setEditLeadStatus] = useState<'pending' | 'dialed' | 'completed' | 'suppressed'>('pending');
+  const [editLeadStatus, setEditLeadStatus] = useState<'pending' | 'dialed' | 'completed' | 'suppressed' | 'archived'>('pending');
   const [editLeadOptOut, setEditLeadOptOut] = useState(false);
+  const [editLeadDnd, setEditLeadDnd] = useState(false);
+  const [editLeadCustomData, setEditLeadCustomData] = useState<Record<string, unknown>>({});
+  const [savingLead, setSavingLead] = useState(false);
+  const [leadDrawerErr, setLeadDrawerErr] = useState<string | null>(null);
+
+  const [addLeadDrawer, setAddLeadDrawer] = useState<{
+    listId: number;
+    fullName: string;
+    phone: string;
+    defaultCountryCode: string;
+    tags: string;
+    dndFlag: boolean;
+    optOutFlag: boolean;
+    customData: Record<string, unknown>;
+  } | null>(null);
+  const [savingAddLead, setSavingAddLead] = useState(false);
+  const [addLeadErr, setAddLeadErr] = useState<string | null>(null);
+
+  // Lead List Edit Drawer state
+  const [editListDrawer, setEditListDrawer] = useState<{
+    id: number;
+    name: string;
+    status: 'ready' | 'archived';
+  } | null>(null);
+  const [savingList, setSavingList] = useState(false);
+  const [listDrawerErr, setListDrawerErr] = useState<string | null>(null);
+
+  // DND Entry Edit Drawer state
+  const [editDndDrawer, setEditDndDrawer] = useState<{
+    id: number;
+    phoneMasked: string;
+    source: 'admin' | 'user_opt_out' | 'dnd';
+    reason: string;
+  } | null>(null);
+  const [savingDnd, setSavingDnd] = useState(false);
+  const [dndDrawerErr, setDndDrawerErr] = useState<string | null>(null);
+
+  // Dependency-safe Confirm Modal (leads / lists / dnc)
+  const [confirmTarget, setConfirmTarget] = useState<{
+    kind: 'lead' | 'list' | 'dnc';
+    id: number;
+    label: string;
+    canArchive: boolean;
+    conflict: DependencyConflictState | null;
+    busy: 'archive' | 'delete' | null;
+    error: string | null;
+  } | null>(null);
 
   // CSV / Excel Upload & Mapping state
   const [listName, setListName] = useState('');
@@ -432,36 +484,217 @@ export const LeadsView: React.FC = () => {
     }
   };
 
+  const openAddLeadDrawer = () => {
+    setAddLeadErr(null);
+    const defaultList =
+      (selectedListId ? Number(selectedListId) : 0) ||
+      overview?.lists.find((l) => l.status !== 'archived')?.id ||
+      overview?.lists[0]?.id ||
+      0;
+    const initCustom: Record<string, unknown> = {};
+    for (const f of fields) {
+      if (f.fieldType === 'boolean') initCustom[f.fieldKey] = false;
+      else initCustom[f.fieldKey] = '';
+    }
+    setAddLeadDrawer({
+      listId: defaultList,
+      fullName: '',
+      phone: '',
+      defaultCountryCode: '+91',
+      tags: '',
+      dndFlag: false,
+      optOutFlag: false,
+      customData: initCustom,
+    });
+  };
+
+  const handleCreateSingleLead = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!addLeadDrawer) return;
+    setSavingAddLead(true);
+    setAddLeadErr(null);
+    try {
+      const cleanedCustom: Record<string, unknown> = {};
+      for (const f of fields) {
+        const raw = addLeadDrawer.customData[f.fieldKey];
+        if (f.fieldType === 'boolean') {
+          cleanedCustom[f.fieldKey] = Boolean(raw);
+        } else if (raw !== '' && raw !== undefined && raw !== null) {
+          cleanedCustom[f.fieldKey] = f.fieldType === 'number' ? Number(raw) : raw;
+        }
+      }
+      await apiFetch('/api/leads', {
+        method: 'POST',
+        body: JSON.stringify({
+          listId: addLeadDrawer.listId,
+          fullName: addLeadDrawer.fullName.trim(),
+          phone: addLeadDrawer.phone.trim(),
+          defaultCountryCode: addLeadDrawer.defaultCountryCode,
+          customData: cleanedCustom,
+          tags: addLeadDrawer.tags
+            .split(',')
+            .map((t) => t.trim())
+            .filter(Boolean),
+          dndFlag: addLeadDrawer.dndFlag,
+          optOutFlag: addLeadDrawer.optOutFlag,
+        }),
+      });
+      setAddLeadDrawer(null);
+      setStatusMsg({ text: `Lead "${addLeadDrawer.fullName.trim()}" added.`, tone: 'success' });
+      await load();
+    } catch (err) {
+      setAddLeadErr(err instanceof Error ? err.message : 'Unable to create lead.');
+    } finally {
+      setSavingAddLead(false);
+    }
+  };
+
   const openLeadEditor = (lead: LeadRow) => {
+    setLeadDrawerErr(null);
     setEditingLead(lead);
     setEditLeadName(lead.fullName);
+    setEditLeadPhone('');
+    setEditLeadCountryCode('+91');
+    setEditLeadListId(lead.listId);
     setEditLeadTags((lead.tagsJson || []).join(', '));
-    setEditLeadStatus((lead.status as 'pending' | 'dialed' | 'completed' | 'suppressed') || 'pending');
-    setEditLeadOptOut(lead.optOutFlag || lead.dndFlag);
+    setEditLeadStatus((lead.status as 'pending' | 'dialed' | 'completed' | 'suppressed' | 'archived') || 'pending');
+    setEditLeadOptOut(lead.optOutFlag);
+    setEditLeadDnd(lead.dndFlag);
+    setEditLeadCustomData({ ...(lead.customDataJson || {}) });
   };
 
   const handleSaveSingleLead = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingLead) return;
+    setSavingLead(true);
+    setLeadDrawerErr(null);
     try {
+      const customData: Record<string, unknown> = { ...editLeadCustomData };
+      for (const f of fields) {
+        if (f.fieldType === 'number' && customData[f.fieldKey] !== '' && customData[f.fieldKey] !== undefined) {
+          customData[f.fieldKey] = Number(customData[f.fieldKey]);
+        }
+      }
+      const payload: Record<string, unknown> = {
+        fullName: editLeadName.trim(),
+        listId: editLeadListId,
+        tags: editLeadTags
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean),
+        status: editLeadStatus,
+        optOutFlag: editLeadOptOut,
+        dndFlag: editLeadDnd,
+        customData,
+      };
+      if (editLeadPhone.trim()) {
+        payload.phone = editLeadPhone.trim();
+        payload.defaultCountryCode = editLeadCountryCode;
+      }
       await apiFetch(`/api/leads/${editingLead.id}`, {
         method: 'PATCH',
-        body: JSON.stringify({
-          fullName: editLeadName.trim(),
-          tags: editLeadTags
-            .split(',')
-            .map((t) => t.trim())
-            .filter(Boolean),
-          status: editLeadStatus,
-          optOutFlag: editLeadOptOut,
-          dndFlag: editLeadOptOut,
-        }),
+        body: JSON.stringify(payload),
       });
       setEditingLead(null);
       setStatusMsg({ text: 'Lead updated.', tone: 'success' });
       await load();
     } catch (err) {
-      setStatusMsg({ text: err instanceof Error ? err.message : 'Update failed', tone: 'danger' });
+      setLeadDrawerErr(err instanceof Error ? err.message : 'Update failed');
+    } finally {
+      setSavingLead(false);
+    }
+  };
+
+  const handleSaveListEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editListDrawer) return;
+    setSavingList(true);
+    setListDrawerErr(null);
+    try {
+      await apiFetch(`/api/leads/lists/${editListDrawer.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: editListDrawer.name.trim(),
+          status: editListDrawer.status,
+        }),
+      });
+      setEditListDrawer(null);
+      setStatusMsg({ text: `Lead list "${editListDrawer.name.trim()}" updated.`, tone: 'success' });
+      await load();
+    } catch (err) {
+      setListDrawerErr(err instanceof Error ? err.message : 'Unable to update lead list.');
+    } finally {
+      setSavingList(false);
+    }
+  };
+
+  const handleSaveDndEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editDndDrawer) return;
+    setSavingDnd(true);
+    setDndDrawerErr(null);
+    try {
+      await apiFetch(`/api/leads/dnc/${editDndDrawer.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          source: editDndDrawer.source,
+          reason: editDndDrawer.reason.trim(),
+        }),
+      });
+      setEditDndDrawer(null);
+      setStatusMsg({ text: 'Suppression entry updated.', tone: 'success' });
+      await load();
+    } catch (err) {
+      setDndDrawerErr(err instanceof Error ? err.message : 'Unable to update suppression entry.');
+    } finally {
+      setSavingDnd(false);
+    }
+  };
+
+  const executeConfirmAction = async (mode: 'archive' | 'delete') => {
+    if (!confirmTarget) return;
+    setConfirmTarget((prev) => (prev ? { ...prev, busy: mode, error: null } : null));
+    try {
+      const isForce = mode === 'delete' && confirmTarget.conflict !== null;
+      const qs = mode === 'archive' ? '?mode=archive' : isForce ? '?force=true' : '';
+      const url =
+        confirmTarget.kind === 'lead'
+          ? `/api/leads/${confirmTarget.id}${qs}`
+          : confirmTarget.kind === 'list'
+          ? `/api/leads/lists/${confirmTarget.id}${qs}`
+          : `/api/leads/dnc/${confirmTarget.id}`;
+      await apiFetch(url, { method: 'DELETE' });
+      setStatusMsg({
+        text:
+          mode === 'archive'
+            ? `"${confirmTarget.label}" archived.`
+            : `"${confirmTarget.label}" removed.`,
+        tone: 'info',
+      });
+      setConfirmTarget(null);
+      await load();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.code === 'FC_HAS_DEPENDENCIES') {
+        const body = err.data || {};
+        setConfirmTarget((prev) =>
+          prev
+            ? {
+                ...prev,
+                busy: null,
+                conflict: {
+                  message: err.message,
+                  canArchive: Boolean(body.canArchive ?? true),
+                  allowForceDelete: Boolean(body.allowForceDelete),
+                  dependencyCount: typeof body.dependencyCount === 'number' ? body.dependencyCount : undefined,
+                },
+              }
+            : null
+        );
+        return;
+      }
+      setConfirmTarget((prev) =>
+        prev ? { ...prev, busy: null, error: err instanceof Error ? err.message : 'Action failed.' } : null
+      );
     }
   };
 
@@ -622,9 +855,16 @@ export const LeadsView: React.FC = () => {
     }
   };
 
-  const handleDeleteDnd = async (id: number) => {
-    await apiFetch(`/api/leads/dnc/${id}`, { method: 'DELETE' });
-    await load();
+  const requestDeleteDnd = (d: LeadOverviewResponse['dncOptOuts'][number]) => {
+    setConfirmTarget({
+      kind: 'dnc',
+      id: d.id,
+      label: d.phoneMasked,
+      canArchive: false,
+      conflict: null,
+      busy: null,
+      error: null,
+    });
   };
 
   const mappingOptions: Array<{ value: string; label: string }> = [
@@ -926,6 +1166,80 @@ export const LeadsView: React.FC = () => {
             </form>
           )}
 
+          {/* Lead Lists Registry */}
+          {overview && overview.lists.length > 0 && (
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+              <div className="border-b border-[var(--border-subtle)] px-5 py-3 text-xs font-semibold text-[var(--text-primary)]">
+                Lead Lists ({overview.lists.length})
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+                    <tr>
+                      <th className="px-4 py-2 font-medium">List Name</th>
+                      <th className="px-4 py-2 font-medium text-right">Valid Leads</th>
+                      <th className="px-4 py-2 font-medium text-right">Errors</th>
+                      <th className="px-4 py-2 font-medium">Status</th>
+                      {canEdit && <th className="px-4 py-2 font-medium text-right">Actions</th>}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-subtle)]">
+                    {overview.lists.map((l) => (
+                      <tr key={l.id} className={l.status === 'archived' ? 'opacity-65' : ''}>
+                        <td className="px-4 py-2.5 font-medium text-[var(--text-primary)]">{l.name}</td>
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums">{l.validRows}</td>
+                        <td className="px-4 py-2.5 text-right font-mono tabular-nums text-[var(--text-secondary)]">
+                          {l.errorRows}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <StatusLabel label={l.status} />
+                        </td>
+                        {canEdit && (
+                          <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setListDrawerErr(null);
+                                setEditListDrawer({
+                                  id: l.id,
+                                  name: l.name,
+                                  status: l.status === 'archived' ? 'archived' : 'ready',
+                                });
+                              }}
+                              className="inline-flex items-center gap-1 text-xs font-medium hover:underline"
+                              style={{ color: 'var(--brand-primary)' }}
+                            >
+                              <Edit3 className="h-3 w-3" />
+                              <span>Edit</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConfirmTarget({
+                                  kind: 'list',
+                                  id: l.id,
+                                  label: l.name,
+                                  canArchive: l.status !== 'archived',
+                                  conflict: null,
+                                  busy: null,
+                                  error: null,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 text-xs text-[var(--status-danger-text)] hover:underline"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              <span>Remove</span>
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
           {/* Import Validation Reports */}
           {overview && overview.importJobs.length > 0 && (
             <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
@@ -965,8 +1279,21 @@ export const LeadsView: React.FC = () => {
           <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
             <div className="border-b border-[var(--border-subtle)] px-5 py-3 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="text-xs font-semibold text-[var(--text-primary)]">
-                  Lead Directory ({overview?.totalFiltered ?? overview?.leads.length ?? 0} matching)
+                <div className="flex items-center gap-3">
+                  <div className="text-xs font-semibold text-[var(--text-primary)]">
+                    Lead Directory ({overview?.totalFiltered ?? overview?.leads.length ?? 0} matching)
+                  </div>
+                  {canEdit && (overview?.lists.length || 0) > 0 && (
+                    <button
+                      type="button"
+                      onClick={openAddLeadDrawer}
+                      className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium text-white"
+                      style={{ backgroundColor: 'var(--brand-primary)' }}
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>Add Lead</span>
+                    </button>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   <div className="relative">
@@ -1003,6 +1330,7 @@ export const LeadsView: React.FC = () => {
                     <option value="dialed">Dialed</option>
                     <option value="completed">Completed</option>
                     <option value="suppressed">Suppressed</option>
+                    <option value="archived">Archived</option>
                   </select>
                   <select
                     value={dndFilter}
@@ -1152,7 +1480,7 @@ export const LeadsView: React.FC = () => {
                         <StatusLabel label={l.status} />
                       </td>
                       {canEdit && (
-                        <td className="px-4 py-2.5 text-right">
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-2">
                           <button
                             type="button"
                             onClick={() => openLeadEditor(l)}
@@ -1161,6 +1489,23 @@ export const LeadsView: React.FC = () => {
                           >
                             <Edit3 className="h-3 w-3" />
                             <span>Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setConfirmTarget({
+                                kind: 'lead',
+                                id: l.id,
+                                label: l.fullName,
+                                canArchive: l.status !== 'archived',
+                                conflict: null,
+                                busy: null,
+                                error: null,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 text-xs text-[var(--status-danger-text)] hover:underline"
+                          >
+                            <Trash2 className="h-3 w-3" />
                           </button>
                         </td>
                       )}
@@ -1453,7 +1798,7 @@ export const LeadsView: React.FC = () => {
                     <th className="px-4 py-2.5 font-medium">Masked Number</th>
                     <th className="px-4 py-2.5 font-medium">Source</th>
                     <th className="px-4 py-2.5 font-medium">Reason</th>
-                    {canEdit && <th className="px-4 py-2.5 font-medium text-right">Remove</th>}
+                    {canEdit && <th className="px-4 py-2.5 font-medium text-right">Actions</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -1463,10 +1808,28 @@ export const LeadsView: React.FC = () => {
                       <td className="px-4 py-2.5 text-[var(--text-secondary)]">{d.source}</td>
                       <td className="px-4 py-2.5 text-[var(--text-secondary)]">{d.reason}</td>
                       {canEdit && (
-                        <td className="px-4 py-2.5 text-right">
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-3">
                           <button
                             type="button"
-                            onClick={() => void handleDeleteDnd(d.id)}
+                            onClick={() => {
+                              setDndDrawerErr(null);
+                              setEditDndDrawer({
+                                id: d.id,
+                                phoneMasked: d.phoneMasked,
+                                source:
+                                  d.source === 'user_opt_out' || d.source === 'dnd' ? d.source : 'admin',
+                                reason: d.reason,
+                              });
+                            }}
+                            className="inline-flex items-center gap-1 text-xs font-medium hover:underline"
+                            style={{ color: 'var(--brand-primary)' }}
+                          >
+                            <Edit3 className="h-3 w-3" />
+                            <span>Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => requestDeleteDnd(d)}
                             className="inline-flex items-center gap-1 text-xs text-[var(--status-danger-text)] hover:underline"
                           >
                             <Trash2 className="h-3 w-3" />
@@ -1568,80 +1931,422 @@ export const LeadsView: React.FC = () => {
         </div>
       )}
 
-      {/* Single Lead Inline Modal */}
-      {editingLead && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
-          <form
-            onSubmit={(e) => void handleSaveSingleLead(e)}
-            className="w-full max-w-md rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4"
-          >
-            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
-              <div>
-                <h3 className="text-sm font-semibold text-[var(--text-primary)]">Edit Lead Record</h3>
-                <div className="font-mono text-xs text-[var(--text-secondary)]">{editingLead.phoneDisplay}</div>
-              </div>
-              <button type="button" onClick={() => setEditingLead(null)}>
-                <X className="h-4 w-4 text-[var(--text-secondary)]" />
-              </button>
-            </div>
+      {/* Add Lead Slide-Over Drawer */}
+      <EditDrawer
+        open={Boolean(addLeadDrawer)}
+        onClose={() => setAddLeadDrawer(null)}
+        title="Add Lead Record"
+        subtitle="Create a lead with automatic E.164 normalization, DND check, and custom variables."
+        submitLabel="Create Lead"
+        onSubmit={(e) => void handleCreateSingleLead(e)}
+        saving={savingAddLead}
+        error={addLeadErr}
+      >
+        {addLeadDrawer && (
+          <div className="space-y-4 text-xs">
             <div>
-              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">Full Name</label>
-              <input
-                required
-                value={editLeadName}
-                onChange={(e) => setEditLeadName(e.target.value)}
-                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">Tags (comma-separated)</label>
-              <input
-                value={editLeadTags}
-                onChange={(e) => setEditLeadTags(e.target.value)}
-                placeholder="priority, warm, west"
-                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">Status</label>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">Lead List</label>
               <select
-                value={editLeadStatus}
-                onChange={(e) => setEditLeadStatus(e.target.value as 'pending' | 'dialed' | 'completed' | 'suppressed')}
+                value={addLeadDrawer.listId}
+                onChange={(e) => setAddLeadDrawer({ ...addLeadDrawer, listId: Number(e.target.value) })}
                 className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
               >
-                <option value="pending">Pending</option>
-                <option value="dialed">Dialed</option>
-                <option value="completed">Completed</option>
-                <option value="suppressed">Suppressed</option>
+                {(overview?.lists || []).map((l) => (
+                  <option key={l.id} value={l.id}>
+                    {l.name} ({l.validRows} leads)
+                  </option>
+                ))}
               </select>
             </div>
-            <label className="flex items-center gap-2 text-xs text-[var(--text-primary)]">
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">Full Name</label>
               <input
-                type="checkbox"
-                checked={editLeadOptOut}
-                onChange={(e) => setEditLeadOptOut(e.target.checked)}
+                required
+                value={addLeadDrawer.fullName}
+                onChange={(e) => setAddLeadDrawer({ ...addLeadDrawer, fullName: e.target.value })}
+                placeholder="e.g. Rohan Kulkarni"
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
               />
-              <span>Mark as Opt-Out / DND Suppressed</span>
-            </label>
-            <div className="flex justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setEditingLead(null)}
-                className="rounded-md border border-[var(--border-subtle)] px-3 py-1.5 text-xs text-[var(--text-secondary)]"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="rounded-md px-4 py-1.5 text-xs font-medium text-white"
-                style={{ backgroundColor: 'var(--brand-primary)' }}
-              >
-                Save Lead
-              </button>
             </div>
-          </form>
-        </div>
-      )}
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Country Code</label>
+                <select
+                  value={addLeadDrawer.defaultCountryCode}
+                  onChange={(e) => setAddLeadDrawer({ ...addLeadDrawer, defaultCountryCode: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-2 font-mono text-xs"
+                >
+                  <option value="+91">+91</option>
+                  <option value="+1">+1</option>
+                  <option value="+44">+44</option>
+                  <option value="+971">+971</option>
+                  <option value="+65">+65</option>
+                </select>
+              </div>
+              <div className="col-span-2">
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Phone Number</label>
+                <input
+                  required
+                  value={addLeadDrawer.phone}
+                  onChange={(e) => setAddLeadDrawer({ ...addLeadDrawer, phone: e.target.value })}
+                  placeholder="9820445511"
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">Tags (comma-separated)</label>
+              <input
+                value={addLeadDrawer.tags}
+                onChange={(e) => setAddLeadDrawer({ ...addLeadDrawer, tags: e.target.value })}
+                placeholder="priority, warm"
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+              />
+            </div>
+
+            {fields.length > 0 && (
+              <div className="space-y-3 border-t border-[var(--border-subtle)] pt-3">
+                <div className="font-semibold text-[var(--text-primary)]">Custom Lead Variables</div>
+                {fields.map((f) => {
+                  const val = addLeadDrawer.customData[f.fieldKey];
+                  const setFieldVal = (next: unknown) =>
+                    setAddLeadDrawer({
+                      ...addLeadDrawer,
+                      customData: { ...addLeadDrawer.customData, [f.fieldKey]: next },
+                    });
+                  return (
+                    <div key={f.id}>
+                      <label className="block font-medium text-[var(--text-secondary)] mb-1">
+                        {f.label} {f.required && <span className="text-[var(--status-danger-text)]">*</span>}
+                      </label>
+                      {f.fieldType === 'boolean' ? (
+                        <label className="inline-flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(val)}
+                            onChange={(e) => setFieldVal(e.target.checked)}
+                          />
+                          <span>Yes / True</span>
+                        </label>
+                      ) : f.fieldType === 'choice' ? (
+                        <select
+                          required={f.required}
+                          value={String(val ?? '')}
+                          onChange={(e) => setFieldVal(e.target.value)}
+                          className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                        >
+                          <option value="">Select...</option>
+                          {(f.optionsJson || []).map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          required={f.required}
+                          type={f.fieldType === 'number' ? 'number' : f.fieldType === 'date' ? 'date' : 'text'}
+                          value={String(val ?? '')}
+                          onChange={(e) => setFieldVal(e.target.value)}
+                          className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-4 border-t border-[var(--border-subtle)] pt-3">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={addLeadDrawer.dndFlag}
+                  onChange={(e) => setAddLeadDrawer({ ...addLeadDrawer, dndFlag: e.target.checked })}
+                />
+                <span>Flag as DND</span>
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={addLeadDrawer.optOutFlag}
+                  onChange={(e) => setAddLeadDrawer({ ...addLeadDrawer, optOutFlag: e.target.checked })}
+                />
+                <span>Mark Opt-Out</span>
+              </label>
+            </div>
+          </div>
+        )}
+      </EditDrawer>
+
+      {/* Single Lead Edit Drawer */}
+      <EditDrawer
+        open={Boolean(editingLead)}
+        onClose={() => setEditingLead(null)}
+        title={editingLead ? `Edit Lead — ${editingLead.fullName}` : 'Edit Lead'}
+        subtitle={editingLead ? `Current Number: ${editingLead.phoneDisplay}` : undefined}
+        submitLabel="Save Lead Changes"
+        onSubmit={(e) => void handleSaveSingleLead(e)}
+        saving={savingLead}
+        error={leadDrawerErr}
+      >
+        {editingLead && (
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Full Name</label>
+                <input
+                  required
+                  value={editLeadName}
+                  onChange={(e) => setEditLeadName(e.target.value)}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Lead List</label>
+                <select
+                  value={editLeadListId}
+                  onChange={(e) => setEditLeadListId(Number(e.target.value))}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                >
+                  {(overview?.lists || []).map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Country Code</label>
+                <select
+                  value={editLeadCountryCode}
+                  onChange={(e) => setEditLeadCountryCode(e.target.value)}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-2 font-mono text-xs"
+                >
+                  <option value="+91">+91</option>
+                  <option value="+1">+1</option>
+                  <option value="+44">+44</option>
+                  <option value="+971">+971</option>
+                  <option value="+65">+65</option>
+                </select>
+              </div>
+              <div className="col-span-2">
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">
+                  Replace Phone Number (Optional)
+                </label>
+                <input
+                  value={editLeadPhone}
+                  onChange={(e) => setEditLeadPhone(e.target.value)}
+                  placeholder="Leave blank to keep existing phone"
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Status</label>
+                <select
+                  value={editLeadStatus}
+                  onChange={(e) =>
+                    setEditLeadStatus(
+                      e.target.value as 'pending' | 'dialed' | 'completed' | 'suppressed' | 'archived'
+                    )
+                  }
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                >
+                  <option value="pending">Pending</option>
+                  <option value="dialed">Dialed</option>
+                  <option value="completed">Completed</option>
+                  <option value="suppressed">Suppressed</option>
+                  <option value="archived">Archived</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Tags (comma-separated)</label>
+                <input
+                  value={editLeadTags}
+                  onChange={(e) => setEditLeadTags(e.target.value)}
+                  placeholder="priority, warm, west"
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                />
+              </div>
+            </div>
+
+            {fields.length > 0 && (
+              <div className="space-y-3 border-t border-[var(--border-subtle)] pt-3">
+                <div className="font-semibold text-[var(--text-primary)]">Custom Lead Variables</div>
+                {fields.map((f) => {
+                  const val = editLeadCustomData[f.fieldKey];
+                  const setFieldVal = (next: unknown) =>
+                    setEditLeadCustomData((prev) => ({ ...prev, [f.fieldKey]: next }));
+                  return (
+                    <div key={f.id}>
+                      <label className="block font-medium text-[var(--text-secondary)] mb-1">
+                        {f.label} {f.required && <span className="text-[var(--status-danger-text)]">*</span>}
+                      </label>
+                      {f.fieldType === 'boolean' ? (
+                        <label className="inline-flex items-center gap-2 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(val)}
+                            onChange={(e) => setFieldVal(e.target.checked)}
+                          />
+                          <span>Yes / True</span>
+                        </label>
+                      ) : f.fieldType === 'choice' ? (
+                        <select
+                          value={String(val ?? '')}
+                          onChange={(e) => setFieldVal(e.target.value)}
+                          className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                        >
+                          <option value="">Select...</option>
+                          {(f.optionsJson || []).map((opt) => (
+                            <option key={opt} value={opt}>
+                              {opt}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          type={f.fieldType === 'number' ? 'number' : f.fieldType === 'date' ? 'date' : 'text'}
+                          value={String(val ?? '')}
+                          onChange={(e) => setFieldVal(e.target.value)}
+                          className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-4 border-t border-[var(--border-subtle)] pt-3">
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editLeadDnd}
+                  onChange={(e) => setEditLeadDnd(e.target.checked)}
+                />
+                <span>DND Suppressed</span>
+              </label>
+              <label className="inline-flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editLeadOptOut}
+                  onChange={(e) => setEditLeadOptOut(e.target.checked)}
+                />
+                <span>Customer Opt-Out</span>
+              </label>
+            </div>
+          </div>
+        )}
+      </EditDrawer>
+
+      {/* Lead List Edit Drawer */}
+      <EditDrawer
+        open={Boolean(editListDrawer)}
+        onClose={() => setEditListDrawer(null)}
+        title={editListDrawer ? `Edit Lead List — ${editListDrawer.name}` : 'Edit Lead List'}
+        submitLabel="Save List Changes"
+        onSubmit={(e) => void handleSaveListEdit(e)}
+        saving={savingList}
+        error={listDrawerErr}
+      >
+        {editListDrawer && (
+          <div className="space-y-4 text-xs">
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">List Name</label>
+              <input
+                required
+                value={editListDrawer.name}
+                onChange={(e) => setEditListDrawer({ ...editListDrawer, name: e.target.value })}
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+              />
+            </div>
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">List Status</label>
+              <select
+                value={editListDrawer.status}
+                onChange={(e) =>
+                  setEditListDrawer({ ...editListDrawer, status: e.target.value as 'ready' | 'archived' })
+                }
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+              >
+                <option value="ready">Ready / Active</option>
+                <option value="archived">Archived</option>
+              </select>
+            </div>
+          </div>
+        )}
+      </EditDrawer>
+
+      {/* DND Entry Edit Drawer */}
+      <EditDrawer
+        open={Boolean(editDndDrawer)}
+        onClose={() => setEditDndDrawer(null)}
+        title={editDndDrawer ? `Edit Suppression — ${editDndDrawer.phoneMasked}` : 'Edit Suppression Entry'}
+        submitLabel="Save Suppression Changes"
+        onSubmit={(e) => void handleSaveDndEdit(e)}
+        saving={savingDnd}
+        error={dndDrawerErr}
+      >
+        {editDndDrawer && (
+          <div className="space-y-4 text-xs">
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">Suppression Source</label>
+              <select
+                value={editDndDrawer.source}
+                onChange={(e) =>
+                  setEditDndDrawer({
+                    ...editDndDrawer,
+                    source: e.target.value as 'admin' | 'user_opt_out' | 'dnd',
+                  })
+                }
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+              >
+                <option value="admin">Admin Suppression</option>
+                <option value="user_opt_out">Customer Opt-Out</option>
+                <option value="dnd">National / Registry DND</option>
+              </select>
+            </div>
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">Suppression Reason</label>
+              <input
+                required
+                value={editDndDrawer.reason}
+                onChange={(e) => setEditDndDrawer({ ...editDndDrawer, reason: e.target.value })}
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+              />
+            </div>
+          </div>
+        )}
+      </EditDrawer>
+
+      <ConfirmActionModal
+        open={Boolean(confirmTarget)}
+        onClose={() => setConfirmTarget(null)}
+        title={
+          confirmTarget
+            ? `Remove ${confirmTarget.kind === 'lead' ? 'Lead' : confirmTarget.kind === 'list' ? 'Lead List' : 'DND Entry'}: ${confirmTarget.label}`
+            : 'Confirm Removal'
+        }
+        description={
+          confirmTarget?.kind === 'dnc'
+            ? 'Removing this number from the DND suppression registry will allow it to be dialed again.'
+            : 'Archiving preserves historical call records and campaign references while hiding the record from active dialing.'
+        }
+        archiveLabel={confirmTarget?.kind === 'list' ? 'Archive List' : 'Archive Lead'}
+        canArchive={Boolean(confirmTarget?.canArchive)}
+        dependencyWarning={confirmTarget?.conflict || null}
+        busyAction={confirmTarget?.busy || null}
+        error={confirmTarget?.error || null}
+        onArchive={() => void executeConfirmAction('archive')}
+        onConfirmDelete={() => void executeConfirmAction('delete')}
+      />
     </div>
   );
 };

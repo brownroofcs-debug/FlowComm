@@ -199,6 +199,8 @@ describe('Phase 7: Security Hardening, White-Label Audit, Scale Indexes & Observ
 
     const csp = liveness.headers.get('content-security-policy') || '';
     assert.ok(csp.includes("default-src 'self'"));
+    assert.ok(csp.includes('https://apis.google.com'));
+    assert.ok(csp.includes('frame-src') && csp.includes('https://*.firebaseapp.com'));
     assert.ok(csp.includes("object-src 'none'"));
     assert.equal(liveness.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(liveness.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
@@ -217,6 +219,18 @@ describe('Phase 7: Security Hardening, White-Label Audit, Scale Indexes & Observ
     const apiReady = await reqJson('/api/ready');
     assert.equal(apiReady.status, 200);
     assert.equal(apiReady.data.ok, true);
+  });
+
+  it('resolves published *.ai.studio platform hosts while rejecting unregistered custom domains with 404', async () => {
+    const aiStudioRes = await reqJson('/api/tenant/resolve?host=flow-comm.ai.studio');
+    assert.equal(aiStudioRes.status, 200);
+    assert.equal(aiStudioRes.data.resolved, true);
+    assert.equal(aiStudioRes.data.isDefaultPlatform, true);
+
+    const unknownRes = await reqJson('/api/tenant/resolve?host=nonexistent-tenant-999.example.com');
+    assert.equal(unknownRes.status, 404);
+    assert.equal(unknownRes.data.resolved, false);
+    assert.equal(unknownRes.data.reason, 'unavailable');
   });
 
   it('validates lead uploads (rejects bad extension, bad MIME, corrupt xlsx header) and unsafe theme URLs', async () => {

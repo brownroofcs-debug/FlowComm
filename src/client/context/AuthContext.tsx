@@ -3,6 +3,20 @@ import { onAuthStateChanged, signInWithPopup, signOut, User as FirebaseUser } fr
 import { auth, googleAuthProvider } from '../../lib/firebase.ts';
 import type { PlatformPermission, TenantPermission } from '../../shared/permissions.ts';
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  data?: Record<string, unknown>;
+
+  constructor(status: number, message: string, data?: Record<string, unknown>) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = typeof data?.code === 'string' ? data.code : undefined;
+    this.data = data;
+  }
+}
+
 export interface TenantThemeConfig {
   productName: string;
   logoUrl: string;
@@ -322,16 +336,26 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         headers.set('X-Active-Tenant-Id', String(activeTenantOverrideId));
       }
       const res = await fetch(url, { ...init, headers });
+      const rawText = await res.text();
       if (!res.ok) {
         if (res.status === 401 && localTokenRef.current) {
           localTokenRef.current = null;
           tokenRef.current = null;
           setProfile(null);
         }
-        const errBody = await res.json().catch(() => ({ error: 'Request failed' }));
-        throw new Error(errBody.error || `HTTP ${res.status}`);
+        let parsedError: string | undefined;
+        let errJson: Record<string, unknown> | undefined;
+        try {
+          errJson = JSON.parse(rawText) as Record<string, unknown>;
+          if (typeof errJson.error === 'string') parsedError = errJson.error;
+          else if (typeof errJson.message === 'string') parsedError = errJson.message;
+        } catch {
+          // Non-JSON response (e.g. proxy/network timeout HTML)
+        }
+        throw new ApiError(res.status, parsedError || `Service request failed (HTTP ${res.status}). Please retry.`, errJson);
       }
-      return (await res.json()) as T;
+      if (!rawText) return {} as T;
+      return JSON.parse(rawText) as T;
     },
     [getAuthToken, activeTenantOverrideId]
   );
@@ -359,7 +383,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       localTokenRef.current = null;
       await signInWithPopup(auth, googleAuthProvider);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Sign in cancelled');
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/unauthorized-domain') {
+        setAuthError(
+          `Google Sign-In requires adding "${window.location.hostname}" to Firebase Authorized Domains, or use Email & Password / First-Run Super Admin Setup below.`
+        );
+      } else if (code === 'auth/popup-blocked') {
+        setAuthError('Sign-in popup was blocked by your browser. Please allow popups or sign in with Email & Password.');
+      } else if (code === 'auth/internal-error') {
+        setAuthError(
+          `Google Sign-In could not initialize on "${window.location.hostname}". Ensure popups/third-party scripts are allowed and "${window.location.hostname}" is listed in Firebase Authorized Domains, or sign in using Email & Password / First-Run Super Admin Setup below.`
+        );
+      } else {
+        setAuthError(err instanceof Error ? err.message : 'Sign in cancelled');
+      }
       setLoading(false);
     }
   };

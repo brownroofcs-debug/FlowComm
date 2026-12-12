@@ -11,11 +11,12 @@ import { toWhiteLabelError } from '../shared/error-codes.ts';
 
 const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline'",
-  "style-src 'self' 'unsafe-inline'",
+  "script-src 'self' 'unsafe-inline' https://apis.google.com https://www.gstatic.com https://accounts.google.com https://*.firebaseapp.com",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "img-src 'self' https: data: blob:",
   "media-src 'self' https: blob: data:",
-  "connect-src 'self' https: wss:",
+  "connect-src 'self' https: wss: ws:",
+  "frame-src 'self' https://*.firebaseapp.com https://accounts.google.com https://apis.google.com",
   "font-src 'self' https: data:",
   "object-src 'none'",
   "base-uri 'self'",
@@ -129,12 +130,18 @@ export function createApiApp(): express.Express {
 
   app.use('/api', apiRouter);
 
+  // Explicit JSON 404 trap so /api/* never falls through to Vite/SPA HTML
+  app.use('/api', (_req, res) => {
+    res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+  });
+
   // Centralized error trap preventing stack/partner/PII leakage
   app.use((err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
     logError('unhandled_api_error', err, {
       method: req.method,
       path: (req.originalUrl || req.url || '').split('?')[0],
     });
+    if (res.headersSent) return;
     res.status(500).json(toWhiteLabelError('FC_INTERNAL_ERROR'));
   });
 

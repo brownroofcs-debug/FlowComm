@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { MessageSquare, PhoneIncoming, Play, Plus, Trash2 } from 'lucide-react';
-import { useAuth } from '../context/AuthContext.tsx';
+import { Edit3, MessageSquare, PhoneIncoming, Play, Plus, Trash2 } from 'lucide-react';
+import { ApiError, useAuth } from '../context/AuthContext.tsx';
 import { StatusLabel } from '../components/StatusBadge.tsx';
+import { EditDrawer } from '../components/EditDrawer.tsx';
+import { ConfirmActionModal, DependencyConflictState } from '../components/ConfirmActionModal.tsx';
 
 interface InboundRoute {
   id: number;
@@ -114,6 +116,43 @@ export const InboundFollowupsView: React.FC = () => {
     unitCostInr: '0.4500',
   });
 
+  const [editRoute, setEditRoute] = useState<{
+    id: number;
+    didNumber: string;
+    label: string;
+    agentId: number;
+    businessHoursStart: string;
+    businessHoursEnd: string;
+    businessDays: string[];
+    fallbackAction: string;
+    fallbackMessage: string;
+    active: boolean;
+  } | null>(null);
+  const [savingRoute, setSavingRoute] = useState(false);
+  const [routeError, setRouteError] = useState<string | null>(null);
+
+  const [editTemplate, setEditTemplate] = useState<{
+    id: number;
+    channel: 'whatsapp' | 'sms';
+    triggerDisposition: string;
+    name: string;
+    bodyTemplate: string;
+    unitCostInr: string;
+    active: boolean;
+  } | null>(null);
+  const [savingTemplate, setSavingTemplate] = useState(false);
+  const [templateError, setTemplateError] = useState<string | null>(null);
+
+  const [confirmTarget, setConfirmTarget] = useState<{
+    kind: 'route' | 'template';
+    id: number;
+    name: string;
+    isActive: boolean;
+    conflict: DependencyConflictState | null;
+    busy: 'archive' | 'delete' | null;
+    error: string | null;
+  } | null>(null);
+
   const load = async () => {
     const [rRes, fRes, aRes] = await Promise.all([
       apiFetch<{ routes: InboundRoute[] }>('/api/inbound'),
@@ -159,9 +198,49 @@ export const InboundFollowupsView: React.FC = () => {
     await load();
   };
 
-  const deleteRoute = async (id: number) => {
-    await apiFetch(`/api/inbound/${id}`, { method: 'DELETE' });
-    await load();
+  const openEditRouteDrawer = (r: InboundRoute) => {
+    setRouteError(null);
+    setEditRoute({
+      id: r.id,
+      didNumber: r.didNumber,
+      label: r.label,
+      agentId: r.agentId,
+      businessHoursStart: r.businessHoursStart,
+      businessHoursEnd: r.businessHoursEnd,
+      businessDays: r.businessDaysJson && r.businessDaysJson.length > 0 ? [...r.businessDaysJson] : ['mon', 'tue', 'wed', 'thu', 'fri'],
+      fallbackAction: r.fallbackAction,
+      fallbackMessage: r.fallbackMessage || '',
+      active: r.active,
+    });
+  };
+
+  const handleSaveRouteEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editRoute) return;
+    setSavingRoute(true);
+    setRouteError(null);
+    try {
+      await apiFetch(`/api/inbound/${editRoute.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          didNumber: editRoute.didNumber.trim(),
+          label: editRoute.label.trim(),
+          agentId: editRoute.agentId,
+          businessHoursStart: editRoute.businessHoursStart,
+          businessHoursEnd: editRoute.businessHoursEnd,
+          businessDays: editRoute.businessDays,
+          fallbackAction: editRoute.fallbackAction,
+          fallbackMessage: editRoute.fallbackMessage.trim(),
+          active: editRoute.active,
+        }),
+      });
+      setEditRoute(null);
+      await load();
+    } catch (err) {
+      setRouteError(err instanceof Error ? err.message : 'Unable to update inbound route.');
+    } finally {
+      setSavingRoute(false);
+    }
   };
 
   const simulateInbound = async (e: React.FormEvent) => {
@@ -197,9 +276,81 @@ export const InboundFollowupsView: React.FC = () => {
     await load();
   };
 
-  const deleteTemplate = async (id: number) => {
-    await apiFetch(`/api/followups/templates/${id}`, { method: 'DELETE' });
-    await load();
+  const openEditTemplateDrawer = (t: FollowupTemplate) => {
+    setTemplateError(null);
+    setEditTemplate({
+      id: t.id,
+      channel: t.channel === 'sms' ? 'sms' : 'whatsapp',
+      triggerDisposition: t.triggerDisposition,
+      name: t.name,
+      bodyTemplate: t.bodyTemplate,
+      unitCostInr: t.unitCostInr,
+      active: t.active,
+    });
+  };
+
+  const handleSaveTemplateEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editTemplate) return;
+    setSavingTemplate(true);
+    setTemplateError(null);
+    try {
+      await apiFetch(`/api/followups/templates/${editTemplate.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          channel: editTemplate.channel,
+          triggerDisposition: editTemplate.triggerDisposition.trim(),
+          name: editTemplate.name.trim(),
+          bodyTemplate: editTemplate.bodyTemplate.trim(),
+          unitCostInr: editTemplate.unitCostInr.trim(),
+          active: editTemplate.active,
+        }),
+      });
+      setEditTemplate(null);
+      await load();
+    } catch (err) {
+      setTemplateError(err instanceof Error ? err.message : 'Unable to update follow-up template.');
+    } finally {
+      setSavingTemplate(false);
+    }
+  };
+
+  const executeConfirmAction = async (mode: 'archive' | 'delete') => {
+    if (!confirmTarget) return;
+    setConfirmTarget((prev) => (prev ? { ...prev, busy: mode, error: null } : null));
+    try {
+      const isForce = mode === 'delete' && confirmTarget.conflict !== null;
+      const qs = mode === 'archive' ? '?mode=archive' : isForce ? '?force=true' : '';
+      const url =
+        confirmTarget.kind === 'route'
+          ? `/api/inbound/${confirmTarget.id}${qs}`
+          : `/api/followups/templates/${confirmTarget.id}${qs}`;
+      await apiFetch(url, { method: 'DELETE' });
+      setConfirmTarget(null);
+      await load();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.code === 'FC_HAS_DEPENDENCIES') {
+        const body = err.data || {};
+        setConfirmTarget((prev) =>
+          prev
+            ? {
+                ...prev,
+                busy: null,
+                conflict: {
+                  message: err.message,
+                  canArchive: Boolean(body.canArchive ?? true),
+                  allowForceDelete: Boolean(body.allowForceDelete),
+                  dependencyCount: typeof body.dependencyCount === 'number' ? body.dependencyCount : undefined,
+                },
+              }
+            : null
+        );
+        return;
+      }
+      setConfirmTarget((prev) =>
+        prev ? { ...prev, busy: null, error: err instanceof Error ? err.message : 'Unable to remove item.' } : null
+      );
+    }
   };
 
   const updateMsgStatus = async (id: number, status: 'delivered' | 'failed') => {
@@ -276,6 +427,14 @@ export const InboundFollowupsView: React.FC = () => {
                       <div className="inline-flex items-center gap-1.5">
                         <button
                           type="button"
+                          onClick={() => openEditRouteDrawer(r)}
+                          className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-1 text-[11px] font-medium text-[var(--brand-primary)] hover:bg-[var(--bg-subtle)]"
+                        >
+                          <Edit3 className="h-3 w-3" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => void toggleRouteActive(r)}
                           className="rounded border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-primary)]"
                         >
@@ -283,9 +442,19 @@ export const InboundFollowupsView: React.FC = () => {
                         </button>
                         <button
                           type="button"
-                          onClick={() => void deleteRoute(r.id)}
+                          onClick={() =>
+                            setConfirmTarget({
+                              kind: 'route',
+                              id: r.id,
+                              name: `${r.didNumber} (${r.label})`,
+                              isActive: r.active,
+                              conflict: null,
+                              busy: null,
+                              error: null,
+                            })
+                          }
                           className="rounded border border-[var(--border-subtle)] p-1 text-[var(--status-danger-text)]"
-                          title="Delete route"
+                          title="Pause or delete route"
                         >
                           <Trash2 className="h-3 w-3" />
                         </button>
@@ -482,6 +651,14 @@ export const InboundFollowupsView: React.FC = () => {
                       <>
                         <button
                           type="button"
+                          onClick={() => openEditTemplateDrawer(t)}
+                          className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--brand-primary)]"
+                        >
+                          <Edit3 className="h-3 w-3" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => void toggleTemplateActive(t)}
                           className="rounded border border-[var(--border-subtle)] px-2 py-0.5 text-[11px]"
                         >
@@ -489,9 +666,19 @@ export const InboundFollowupsView: React.FC = () => {
                         </button>
                         <button
                           type="button"
-                          onClick={() => void deleteTemplate(t.id)}
+                          onClick={() =>
+                            setConfirmTarget({
+                              kind: 'template',
+                              id: t.id,
+                              name: t.name,
+                              isActive: t.active,
+                              conflict: null,
+                              busy: null,
+                              error: null,
+                            })
+                          }
                           className="text-[var(--status-danger-text)]"
-                          title="Delete template"
+                          title="Pause or delete template"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -612,6 +799,237 @@ export const InboundFollowupsView: React.FC = () => {
           </div>
         </section>
       </div>
+
+      <EditDrawer
+        open={Boolean(editRoute)}
+        onClose={() => setEditRoute(null)}
+        title={editRoute ? `Edit Inbound Route — ${editRoute.didNumber}` : 'Edit Inbound Route'}
+        subtitle="Modify DID number, assigned voice agent, business hours, and fallback handling."
+        submitLabel="Save Route Changes"
+        onSubmit={(e) => void handleSaveRouteEdit(e)}
+        saving={savingRoute}
+        error={routeError}
+      >
+        {editRoute && (
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">DID Number</label>
+                <input
+                  required
+                  value={editRoute.didNumber}
+                  onChange={(e) => setEditRoute({ ...editRoute, didNumber: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Line Label</label>
+                <input
+                  required
+                  value={editRoute.label}
+                  onChange={(e) => setEditRoute({ ...editRoute, label: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Assigned Voice Agent</label>
+                <select
+                  value={editRoute.agentId}
+                  onChange={(e) => setEditRoute({ ...editRoute, agentId: Number(e.target.value) })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                >
+                  {agents.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Fallback Action</label>
+                <select
+                  value={editRoute.fallbackAction}
+                  onChange={(e) => setEditRoute({ ...editRoute, fallbackAction: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                >
+                  <option value="voicemail_callback">voicemail_callback</option>
+                  <option value="play_fallback_message">play_fallback_message</option>
+                  <option value="transfer_queue">transfer_queue</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Business Hours Start</label>
+                <input
+                  type="time"
+                  value={editRoute.businessHoursStart}
+                  onChange={(e) => setEditRoute({ ...editRoute, businessHoursStart: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Business Hours End</label>
+                <input
+                  type="time"
+                  value={editRoute.businessHoursEnd}
+                  onChange={(e) => setEditRoute({ ...editRoute, businessHoursEnd: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1.5">Business Days</label>
+              <div className="flex flex-wrap gap-1.5">
+                {WEEKDAYS.map((d) => {
+                  const active = editRoute.businessDays.includes(d.key);
+                  return (
+                    <button
+                      key={d.key}
+                      type="button"
+                      onClick={() => {
+                        const exists = editRoute.businessDays.includes(d.key);
+                        if (exists && editRoute.businessDays.length === 1) return;
+                        setEditRoute({
+                          ...editRoute,
+                          businessDays: exists
+                            ? editRoute.businessDays.filter((x) => x !== d.key)
+                            : [...editRoute.businessDays, d.key],
+                        });
+                      }}
+                      className="rounded px-2.5 py-1 text-[11px] font-medium border"
+                      style={{
+                        backgroundColor: active ? 'var(--brand-primary)' : 'var(--bg-subtle)',
+                        color: active ? '#FFFFFF' : 'var(--text-secondary)',
+                        borderColor: active ? 'var(--brand-primary)' : 'var(--border-subtle)',
+                      }}
+                    >
+                      {d.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">Fallback Announcement</label>
+              <textarea
+                rows={3}
+                required
+                value={editRoute.fallbackMessage}
+                onChange={(e) => setEditRoute({ ...editRoute, fallbackMessage: e.target.value })}
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+              />
+            </div>
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={editRoute.active}
+                onChange={(e) => setEditRoute({ ...editRoute, active: e.target.checked })}
+              />
+              <span>Route active and accepting inbound calls</span>
+            </label>
+          </div>
+        )}
+      </EditDrawer>
+
+      <EditDrawer
+        open={Boolean(editTemplate)}
+        onClose={() => setEditTemplate(null)}
+        title={editTemplate ? `Edit Follow-Up Rule — ${editTemplate.name}` : 'Edit Follow-Up Rule'}
+        subtitle="Adjust channel, trigger disposition, template variables, and unit cost."
+        submitLabel="Save Rule Changes"
+        onSubmit={(e) => void handleSaveTemplateEdit(e)}
+        saving={savingTemplate}
+        error={templateError}
+      >
+        {editTemplate && (
+          <div className="space-y-4 text-xs">
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">Rule Name</label>
+              <input
+                required
+                value={editTemplate.name}
+                onChange={(e) => setEditTemplate({ ...editTemplate, name: e.target.value })}
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+              />
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Channel</label>
+                <select
+                  value={editTemplate.channel}
+                  onChange={(e) =>
+                    setEditTemplate({ ...editTemplate, channel: e.target.value as 'whatsapp' | 'sms' })
+                  }
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                >
+                  <option value="whatsapp">WhatsApp</option>
+                  <option value="sms">SMS</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Trigger Disposition</label>
+                <input
+                  required
+                  value={editTemplate.triggerDisposition}
+                  onChange={(e) => setEditTemplate({ ...editTemplate, triggerDisposition: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Cost / Msg (INR)</label>
+                <input
+                  required
+                  value={editTemplate.unitCostInr}
+                  onChange={(e) => setEditTemplate({ ...editTemplate, unitCostInr: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">Message Body Template</label>
+              <textarea
+                rows={4}
+                required
+                value={editTemplate.bodyTemplate}
+                onChange={(e) => setEditTemplate({ ...editTemplate, bodyTemplate: e.target.value })}
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+              />
+              <p className="mt-1 text-[11px] text-[var(--text-secondary)]">
+                Supports {'{{lead_name}}'}, {'{{disposition}}'}, and custom lead field keys.
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={editTemplate.active}
+                onChange={(e) => setEditTemplate({ ...editTemplate, active: e.target.checked })}
+              />
+              <span>Rule active for automated follow-ups</span>
+            </label>
+          </div>
+        )}
+      </EditDrawer>
+
+      <ConfirmActionModal
+        open={Boolean(confirmTarget)}
+        onClose={() => setConfirmTarget(null)}
+        title={
+          confirmTarget
+            ? `${confirmTarget.kind === 'route' ? 'Inbound Route' : 'Follow-Up Rule'}: ${confirmTarget.name}`
+            : 'Confirm Action'
+        }
+        description={
+          confirmTarget?.kind === 'route'
+            ? 'Pause this DID route to temporarily stop inbound routing, or remove it permanently.'
+            : 'Pause this template to stop sending future messages while retaining dispatched ledger references, or delete it.'
+        }
+        archiveLabel={confirmTarget?.kind === 'route' ? 'Pause Route' : 'Pause Template'}
+        canArchive={Boolean(confirmTarget?.isActive)}
+        dependencyWarning={confirmTarget?.conflict || null}
+        busyAction={confirmTarget?.busy || null}
+        error={confirmTarget?.error || null}
+        onArchive={() => void executeConfirmAction('archive')}
+        onConfirmDelete={() => void executeConfirmAction('delete')}
+      />
     </div>
   );
 };

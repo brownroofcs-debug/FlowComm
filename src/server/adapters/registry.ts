@@ -12,10 +12,24 @@ const ADAPTERS: Record<string, VoiceProviderAdapter> = {
 
 export function registerPartnerAdapter(code: string, displayName: string): VoiceProviderAdapter {
   const cleanCode = code.trim().toLowerCase();
-  if (ADAPTERS[cleanCode]) return ADAPTERS[cleanCode];
-  const stub = new CustomPartnerStubAdapter(cleanCode, displayName);
+  const existing = ADAPTERS[cleanCode];
+  if (existing) {
+    if (existing instanceof CustomPartnerStubAdapter && displayName.trim()) {
+      const updated = new CustomPartnerStubAdapter(cleanCode, displayName.trim());
+      ADAPTERS[cleanCode] = updated;
+      return updated;
+    }
+    return existing;
+  }
+  const stub = new CustomPartnerStubAdapter(cleanCode, displayName.trim() || cleanCode);
   ADAPTERS[cleanCode] = stub;
   return stub;
+}
+
+export function unregisterPartnerAdapter(code: string): void {
+  const cleanCode = code.trim().toLowerCase();
+  if (cleanCode === 'native_voicebot') return;
+  delete ADAPTERS[cleanCode];
 }
 
 export function getVoiceAdapter(providerCode: string): VoiceProviderAdapter {

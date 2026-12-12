@@ -196,9 +196,133 @@ export const PROVIDER_MAPPINGS: Record<string, ProviderMappingSpec> = {
   },
 };
 
+const customMappings: Record<string, ProviderMappingSpec> = {};
+
+const VALID_STATUSES = new Set<InternalCallStatus>(['completed', 'busy', 'no_answer', 'failed']);
+const VALID_OUTCOMES = new Set<InternalDispositionOutcome>([
+  'Interested',
+  'Callback Scheduled',
+  'Follow Up',
+  'Not Interested',
+  'DND / Opt-Out',
+  'Busy / No Answer',
+  'Wrong Number',
+]);
+
+export interface RawMappingConfigInput {
+  statuses?: Record<string, unknown>;
+  outcomes?: Record<string, unknown>;
+  extractedFields?: Record<string, unknown>;
+}
+
+function normalizeStatusDict(raw?: Record<string, unknown>): Record<string, InternalCallStatus> {
+  const out: Record<string, InternalCallStatus> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+    const val = String(v || '').trim().toLowerCase().replace(/[\s-]+/g, '_') as InternalCallStatus;
+    if (key && VALID_STATUSES.has(val)) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function normalizeOutcomeDict(raw?: Record<string, unknown>): Record<string, InternalDispositionOutcome> {
+  const out: Record<string, InternalDispositionOutcome> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || '').trim().toLowerCase().replace(/[\s/]+/g, '_');
+    const val = String(v || '').trim() as InternalDispositionOutcome;
+    if (key && VALID_OUTCOMES.has(val)) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function normalizeFieldDict(raw?: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || '').trim().toLowerCase();
+    const val = String(v || '').trim();
+    if (key && val) {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+export function resolveProviderMappingSpec(providerCode: string): ProviderMappingSpec | undefined {
+  const code = providerCode.trim().toLowerCase();
+  const base = PROVIDER_MAPPINGS[code];
+  const override = customMappings[code];
+  if (!base && !override) return undefined;
+  return {
+    providerCode: code,
+    providerLabel: override?.providerLabel || base?.providerLabel || code,
+    statuses: {
+      ...DEFAULT_STATUS_MAP,
+      ...(base?.statuses || {}),
+      ...(override?.statuses || {}),
+    },
+    outcomes: {
+      ...DEFAULT_OUTCOME_MAP,
+      ...(base?.outcomes || {}),
+      ...(override?.outcomes || {}),
+    },
+    extractedFields: {
+      ...DEFAULT_FIELD_MAP,
+      ...(base?.extractedFields || {}),
+      ...(override?.extractedFields || {}),
+    },
+  };
+}
+
+export function upsertCustomProviderMapping(params: {
+  providerCode: string;
+  providerLabel?: string;
+  mappingConfig?: RawMappingConfigInput | null;
+}): ProviderMappingSpec {
+  const code = params.providerCode.trim().toLowerCase();
+  const base = PROVIDER_MAPPINGS[code];
+  const prev = customMappings[code];
+  const cfg = params.mappingConfig || {};
+  const next: ProviderMappingSpec = {
+    providerCode: code,
+    providerLabel: params.providerLabel?.trim() || prev?.providerLabel || base?.providerLabel || code,
+    statuses: normalizeStatusDict(cfg.statuses),
+    outcomes: normalizeOutcomeDict(cfg.outcomes),
+    extractedFields: normalizeFieldDict(cfg.extractedFields),
+  };
+  customMappings[code] = next;
+  return resolveProviderMappingSpec(code)!;
+}
+
+export function removeCustomProviderMapping(providerCode: string): void {
+  delete customMappings[providerCode.trim().toLowerCase()];
+}
+
+export function syncProviderMappingsFromDb(
+  rows: Array<{ code: string; displayName: string; mappingConfigJson?: unknown }>
+): void {
+  for (const row of rows) {
+    const cfg =
+      row.mappingConfigJson && typeof row.mappingConfigJson === 'object'
+        ? (row.mappingConfigJson as RawMappingConfigInput)
+        : {};
+    upsertCustomProviderMapping({
+      providerCode: row.code,
+      providerLabel: row.displayName,
+      mappingConfig: cfg,
+    });
+  }
+}
+
 export function normalizeProviderCallStatus(providerCode: string, rawStatus?: string | null): InternalCallStatus {
   const key = String(rawStatus || 'completed').trim().toLowerCase().replace(/[\s-]+/g, '_');
-  const spec = PROVIDER_MAPPINGS[providerCode];
+  const spec = resolveProviderMappingSpec(providerCode);
   return spec?.statuses[key] || DEFAULT_STATUS_MAP[key] || 'completed';
 }
 
@@ -208,7 +332,7 @@ export function normalizeProviderOutcome(
 ): InternalDispositionOutcome | null {
   if (!rawOutcome || !rawOutcome.trim()) return null;
   const key = rawOutcome.trim().toLowerCase().replace(/[\s/]+/g, '_');
-  const spec = PROVIDER_MAPPINGS[providerCode];
+  const spec = resolveProviderMappingSpec(providerCode);
   return spec?.outcomes[key] || DEFAULT_OUTCOME_MAP[key] || null;
 }
 
@@ -217,7 +341,7 @@ export function normalizeProviderExtractedFields(
   rawFields?: Record<string, unknown> | null
 ): Record<string, unknown> {
   if (!rawFields || typeof rawFields !== 'object') return {};
-  const spec = PROVIDER_MAPPINGS[providerCode];
+  const spec = resolveProviderMappingSpec(providerCode);
   const fieldMap = spec?.extractedFields || DEFAULT_FIELD_MAP;
   const normalized: Record<string, unknown> = {};
 
@@ -235,8 +359,12 @@ export function normalizeProviderExtractedFields(
 }
 
 export function getProviderMappingSpecs(providerCode?: string): ProviderMappingSpec[] {
-  if (providerCode && PROVIDER_MAPPINGS[providerCode]) {
-    return [PROVIDER_MAPPINGS[providerCode]];
+  if (providerCode) {
+    const spec = resolveProviderMappingSpec(providerCode);
+    return spec ? [spec] : [];
   }
-  return Object.values(PROVIDER_MAPPINGS);
+  const codes = new Set([...Object.keys(PROVIDER_MAPPINGS), ...Object.keys(customMappings)]);
+  return Array.from(codes)
+    .map((c) => resolveProviderMappingSpec(c))
+    .filter((s): s is ProviderMappingSpec => Boolean(s));
 }

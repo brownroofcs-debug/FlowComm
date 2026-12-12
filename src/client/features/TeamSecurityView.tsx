@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { History, KeyRound, LogOut, ShieldCheck, UserPlus } from 'lucide-react';
-import { useAuth } from '../context/AuthContext.tsx';
+import { Edit3, History, KeyRound, LogOut, ShieldCheck, Trash2, UserPlus } from 'lucide-react';
+import { ApiError, useAuth } from '../context/AuthContext.tsx';
 import { StatusLabel } from '../components/StatusBadge.tsx';
+import { EditDrawer } from '../components/EditDrawer.tsx';
+import { ConfirmActionModal, DependencyConflictState } from '../components/ConfirmActionModal.tsx';
 import {
   resolveEffectivePermissions,
   TENANT_PERMISSIONS,
@@ -76,9 +78,30 @@ export const TeamSecurityView: React.FC = () => {
     presetRole: 'CAMPAIGN_MANAGER',
   });
 
-  // Branding settings
+  // Workspace settings
   const [brandTitle, setBrandTitle] = useState(profile?.tenant.brandTitle || '');
   const [accentColor, setAccentColor] = useState(profile?.tenant.accentColor || '#3730A3');
+  const [timezone, setTimezone] = useState(profile?.tenant.timezone || 'Asia/Kolkata');
+  const [maskPhoneByDefault, setMaskPhoneByDefault] = useState(Boolean(profile?.tenant.maskPhoneByDefault ?? true));
+
+  const [editMember, setEditMember] = useState<{
+    id: number;
+    email: string;
+    name: string;
+    systemRole: 'TENANT_ADMIN' | 'TENANT_USER';
+    presetRole: 'CAMPAIGN_MANAGER' | 'ANALYST' | 'VIEWER';
+    status: 'active' | 'disabled';
+    permissionsJson: Record<string, boolean>;
+  } | null>(null);
+  const [savingMember, setSavingMember] = useState(false);
+  const [memberDrawerErr, setMemberDrawerErr] = useState<string | null>(null);
+
+  const [confirmMember, setConfirmMember] = useState<{
+    member: TeamMember;
+    conflict: DependencyConflictState | null;
+    busy: 'archive' | 'delete' | null;
+    error: string | null;
+  } | null>(null);
 
   const [totpSetup, setTotpSetup] = useState<{ secret: string; otpauthUri: string } | null>(null);
   const [totpCode, setTotpCode] = useState('');
@@ -91,8 +114,16 @@ export const TeamSecurityView: React.FC = () => {
     if (profile) {
       setBrandTitle(profile.tenant.brandTitle || '');
       setAccentColor(profile.tenant.accentColor || '#3730A3');
+      setTimezone(profile.tenant.timezone || 'Asia/Kolkata');
+      setMaskPhoneByDefault(Boolean(profile.tenant.maskPhoneByDefault ?? true));
     }
-  }, [profile?.tenant.id, profile?.tenant.brandTitle, profile?.tenant.accentColor]);
+  }, [
+    profile?.tenant.id,
+    profile?.tenant.brandTitle,
+    profile?.tenant.accentColor,
+    profile?.tenant.timezone,
+    profile?.tenant.maskPhoneByDefault,
+  ]);
 
   const load = async () => {
     const sRes = await apiFetch<{ sessions: SessionItem[] }>('/api/auth/sessions').catch(() => ({ sessions: [] }));
@@ -157,16 +188,99 @@ export const TeamSecurityView: React.FC = () => {
     await updateMember(member, { permissionsJson: next });
   };
 
+  const openMemberDrawer = (m: TeamMember) => {
+    setMemberDrawerErr(null);
+    setEditMember({
+      id: m.id,
+      email: m.email,
+      name: m.name,
+      systemRole: m.systemRole === 'TENANT_ADMIN' ? 'TENANT_ADMIN' : 'TENANT_USER',
+      presetRole:
+        m.presetRole === 'ANALYST' || m.presetRole === 'VIEWER' ? m.presetRole : 'CAMPAIGN_MANAGER',
+      status: m.status === 'disabled' ? 'disabled' : 'active',
+      permissionsJson: { ...(m.permissionsJson || {}) },
+    });
+  };
+
+  const handleSaveMemberDrawer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editMember) return;
+    setSavingMember(true);
+    setMemberDrawerErr(null);
+    try {
+      await apiFetch(`/api/team/${editMember.id}/permissions`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          name: editMember.name.trim(),
+          systemRole: editMember.systemRole,
+          presetRole: editMember.presetRole,
+          status: editMember.status,
+          permissionsJson: editMember.permissionsJson,
+        }),
+      });
+      setMsg(`Updated profile and permissions for ${editMember.name.trim()}.`);
+      setEditMember(null);
+      await load();
+    } catch (err) {
+      setMemberDrawerErr(err instanceof Error ? err.message : 'Unable to save member changes.');
+    } finally {
+      setSavingMember(false);
+    }
+  };
+
+  const executeConfirmMemberAction = async (mode: 'archive' | 'delete') => {
+    if (!confirmMember) return;
+    setConfirmMember((prev) => (prev ? { ...prev, busy: mode, error: null } : null));
+    try {
+      const isForce = mode === 'delete' && confirmMember.conflict !== null;
+      const qs = mode === 'archive' ? '?mode=archive' : isForce ? '?force=true' : '';
+      await apiFetch(`/api/team/${confirmMember.member.id}${qs}`, { method: 'DELETE' });
+      setMsg(
+        mode === 'archive'
+          ? `Member ${confirmMember.member.name} deactivated and active sessions revoked.`
+          : `Member ${confirmMember.member.name} removed from workspace.`
+      );
+      setConfirmMember(null);
+      await load();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.code === 'FC_HAS_DEPENDENCIES') {
+        const body = err.data || {};
+        setConfirmMember((prev) =>
+          prev
+            ? {
+                ...prev,
+                busy: null,
+                conflict: {
+                  message: err.message,
+                  canArchive: Boolean(body.canArchive ?? true),
+                  allowForceDelete: Boolean(body.allowForceDelete),
+                  dependencyCount: typeof body.dependencyCount === 'number' ? body.dependencyCount : undefined,
+                },
+              }
+            : null
+        );
+        return;
+      }
+      setConfirmMember((prev) =>
+        prev ? { ...prev, busy: null, error: err instanceof Error ? err.message : 'Unable to remove member.' } : null
+      );
+    }
+  };
+
   const saveBranding = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrMsg(null);
-    await apiFetch('/api/settings/tenant', {
-      method: 'PATCH',
-      body: JSON.stringify({ brandTitle, accentColor }),
-    });
-    await refreshProfile();
-    await load();
-    setMsg('Workspace branding updated.');
+    try {
+      await apiFetch('/api/settings/tenant', {
+        method: 'PATCH',
+        body: JSON.stringify({ brandTitle, accentColor, timezone, maskPhoneByDefault }),
+      });
+      await refreshProfile();
+      await load();
+      setMsg('Workspace branding, timezone, and privacy settings updated.');
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Unable to save workspace settings.');
+    }
   };
 
   const startTotpSetup = async () => {
@@ -319,18 +433,38 @@ export const TeamSecurityView: React.FC = () => {
           <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4">
             <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
               <ShieldCheck className="h-4 w-4" style={{ color: 'var(--brand-accent)' }} />
-              <span>White-Label Workspace Branding</span>
+              <span>Workspace Branding, Timezone &amp; Privacy Settings</span>
             </div>
             <form onSubmit={(e) => void saveBranding(e)} className="space-y-3">
-              <div>
-                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
-                  Workspace Display Title
-                </label>
-                <input
-                  value={brandTitle}
-                  onChange={(e) => setBrandTitle(e.target.value)}
-                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
-                />
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                    Workspace Display Title
+                  </label>
+                  <input
+                    required
+                    value={brandTitle}
+                    onChange={(e) => setBrandTitle(e.target.value)}
+                    className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
+                    Workspace Timezone
+                  </label>
+                  <select
+                    value={timezone}
+                    onChange={(e) => setTimezone(e.target.value)}
+                    className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                  >
+                    <option value="Asia/Kolkata">Asia/Kolkata (IST · UTC+05:30)</option>
+                    <option value="Asia/Dubai">Asia/Dubai (GST · UTC+04:00)</option>
+                    <option value="Asia/Singapore">Asia/Singapore (SGT · UTC+08:00)</option>
+                    <option value="Europe/London">Europe/London (GMT/BST)</option>
+                    <option value="America/New_York">America/New_York (ET)</option>
+                    <option value="UTC">UTC</option>
+                  </select>
+                </div>
               </div>
               <div>
                 <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1">
@@ -350,12 +484,20 @@ export const TeamSecurityView: React.FC = () => {
                   />
                 </div>
               </div>
+              <label className="flex items-center gap-2 text-xs text-[var(--text-primary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={maskPhoneByDefault}
+                  onChange={(e) => setMaskPhoneByDefault(e.target.checked)}
+                />
+                <span>Mask customer phone numbers by default across directories and logs</span>
+              </label>
               <button
                 type="submit"
                 className="rounded-md px-4 py-2 text-xs font-medium text-white"
                 style={{ backgroundColor: 'var(--brand-primary)' }}
               >
-                Apply Branding
+                Save Workspace Settings
               </button>
             </form>
           </section>
@@ -492,21 +634,33 @@ export const TeamSecurityView: React.FC = () => {
                       </td>
                       <td className="px-4 py-3 align-top space-y-1.5">
                         <StatusLabel label={m.status} />
-                        {m.id !== profile?.user.id && (
-                          <div>
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => openMemberDrawer(m)}
+                            className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--brand-primary)] hover:bg-[var(--bg-subtle)]"
+                          >
+                            <Edit3 className="h-3 w-3" />
+                            <span>Edit</span>
+                          </button>
+                          {m.id !== profile?.user.id && (
                             <button
                               type="button"
                               onClick={() =>
-                                void updateMember(m, {
-                                  status: m.status === 'disabled' ? 'active' : 'disabled',
+                                setConfirmMember({
+                                  member: m,
+                                  conflict: null,
+                                  busy: null,
+                                  error: null,
                                 })
                               }
-                              className="text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] underline"
+                              className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-danger-text)] hover:bg-[var(--bg-subtle)]"
                             >
-                              {m.status === 'disabled' ? 'Reactivate' : 'Deactivate'}
+                              <Trash2 className="h-3 w-3" />
+                              <span>Remove</span>
                             </button>
-                          </div>
-                        )}
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -622,6 +776,135 @@ export const TeamSecurityView: React.FC = () => {
           </div>
         </section>
       )}
+
+      <EditDrawer
+        open={Boolean(editMember)}
+        onClose={() => setEditMember(null)}
+        title={editMember ? `Edit Team Member — ${editMember.name}` : 'Edit Team Member'}
+        subtitle={editMember?.email}
+        submitLabel="Save Member Changes"
+        onSubmit={(e) => void handleSaveMemberDrawer(e)}
+        saving={savingMember}
+        error={memberDrawerErr}
+      >
+        {editMember && (
+          <div className="space-y-4 text-xs">
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1">Display Name</label>
+              <input
+                required
+                value={editMember.name}
+                onChange={(e) => setEditMember({ ...editMember, name: e.target.value })}
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Workspace Role</label>
+                <select
+                  value={editMember.systemRole}
+                  onChange={(e) =>
+                    setEditMember({ ...editMember, systemRole: e.target.value as 'TENANT_ADMIN' | 'TENANT_USER' })
+                  }
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                >
+                  <option value="TENANT_USER">Tenant User</option>
+                  <option value="TENANT_ADMIN">Tenant Admin</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Preset Role</label>
+                <select
+                  disabled={editMember.systemRole === 'TENANT_ADMIN'}
+                  value={editMember.presetRole}
+                  onChange={(e) =>
+                    setEditMember({
+                      ...editMember,
+                      presetRole: e.target.value as 'CAMPAIGN_MANAGER' | 'ANALYST' | 'VIEWER',
+                    })
+                  }
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs disabled:opacity-60"
+                >
+                  <option value="CAMPAIGN_MANAGER">Campaign Manager</option>
+                  <option value="ANALYST">Analyst</option>
+                  <option value="VIEWER">Viewer</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Account Status</label>
+                <select
+                  disabled={editMember.id === profile?.user.id}
+                  value={editMember.status}
+                  onChange={(e) =>
+                    setEditMember({ ...editMember, status: e.target.value as 'active' | 'disabled' })
+                  }
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs disabled:opacity-60"
+                >
+                  <option value="active">Active</option>
+                  <option value="disabled">Disabled</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
+              <div className="font-semibold text-[var(--text-primary)]">Granular Capabilities</div>
+              {editMember.systemRole === 'TENANT_ADMIN' ? (
+                <p className="text-[11px] text-[var(--text-secondary)]">
+                  Tenant Admins automatically hold all 11 workspace capabilities.
+                </p>
+              ) : (
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {TENANT_PERMISSIONS.map((perm) => {
+                    const resolved = resolveEffectivePermissions(
+                      editMember.systemRole,
+                      editMember.presetRole,
+                      editMember.permissionsJson
+                    );
+                    const checked = Boolean(resolved[perm]);
+                    return (
+                      <label
+                        key={perm}
+                        className="flex items-center gap-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/60 px-2.5 py-2 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setEditMember({
+                              ...editMember,
+                              permissionsJson: {
+                                ...editMember.permissionsJson,
+                                [perm]: !checked,
+                              },
+                            })
+                          }
+                        />
+                        <span>{PERM_LABELS[perm]}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </EditDrawer>
+
+      <ConfirmActionModal
+        open={Boolean(confirmMember)}
+        onClose={() => setConfirmMember(null)}
+        title={confirmMember ? `Deactivate or Remove "${confirmMember.member.name}"` : 'Remove Member'}
+        description="Deactivating disables sign-in and revokes active sessions while preserving CERT-In audit history. Users without audit records can be deleted permanently."
+        archiveLabel="Deactivate Account"
+        confirmDeleteLabel="Delete Permanently"
+        canArchive={confirmMember?.member.status !== 'disabled'}
+        dependencyWarning={confirmMember?.conflict || null}
+        busyAction={confirmMember?.busy || null}
+        error={confirmMember?.error || null}
+        onArchive={() => void executeConfirmMemberAction('archive')}
+        onConfirmDelete={() => void executeConfirmMemberAction('delete')}
+      />
     </div>
   );
 };

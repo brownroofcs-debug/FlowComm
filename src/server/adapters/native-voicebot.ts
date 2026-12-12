@@ -1,5 +1,10 @@
 import crypto from 'node:crypto';
-import { GoogleGenAI } from '@google/genai';
+import {
+  generateAgentReplyTurn,
+  getCostTariffsForDriverProfile,
+  normalizeEngineProfile,
+  synthesizeAgentSpeech,
+} from '../lib/voice-catalog.ts';
 import {
   normalizeProviderCallStatus,
   normalizeProviderExtractedFields,
@@ -23,40 +28,6 @@ import {
   WebCallTurnResult,
 } from './types.ts';
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
-
-const ttsAi = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
-  httpOptions: {
-    headers: { 'User-Agent': 'aistudio-build' },
-  },
-});
-
-// Internal COGS tariff table (INR) for Super Admin margin tracking only.
-const STT_RATE_PER_MIN_INR: Record<string, number> = {
-  gemini_transcribe: 0.16,
-  sarvam_saarika: 0.24,
-  openai_whisper: 0.35,
-};
-
-const LLM_RATE_PER_1K_TOKENS_INR: Record<string, number> = {
-  gemini_4_hydrogen: 0.06,
-  gemini_4_live: 0.14,
-  openai_gpt4o_mini: 0.12,
-};
-
-const TTS_RATE_PER_1K_CHARS_INR: Record<string, number> = {
-  gemini_38_tts: 0.11,
-  sarvam_bulbul: 0.18,
-  murf_studio: 0.28,
-};
-
 const TELEPHONY_RATE_PER_MIN_INR: Record<string, number> = {
   webrtc: 0.04,
   sip_trunk: 0.65,
@@ -76,15 +47,13 @@ export function calculateNativeCostMetadata(params: {
   const outputTokens = Math.max(24, Math.round((params.outputChars || Math.max(90, safeDuration * 14)) / 4));
   const ttsChars = Math.max(0, params.ttsCharacters ?? (params.outputChars || Math.max(80, safeDuration * 14)));
 
-  const sttRate = STT_RATE_PER_MIN_INR[params.profile.sttDriver] ?? 0.18;
-  const llmRate = LLM_RATE_PER_1K_TOKENS_INR[params.profile.llmDriver] ?? 0.08;
-  const ttsRate = TTS_RATE_PER_1K_CHARS_INR[params.profile.ttsDriver] ?? 0.12;
+  const tariffs = getCostTariffsForDriverProfile(params.profile);
   const telDriver = params.direction === 'web_test' ? 'webrtc' : params.profile.telephonyDriver;
   const telRate = TELEPHONY_RATE_PER_MIN_INR[telDriver] ?? 0.65;
 
-  const sttCostInr = Number((durationMin * sttRate).toFixed(4));
-  const llmCostInr = Number((((inputTokens + outputTokens) / 1000) * llmRate).toFixed(4));
-  const ttsCostInr = Number(((ttsChars / 1000) * ttsRate).toFixed(4));
+  const sttCostInr = Number((durationMin * tariffs.sttPerMinInr).toFixed(4));
+  const llmCostInr = Number((durationMin * tariffs.llmPerMinInr).toFixed(4));
+  const ttsCostInr = Number((durationMin * tariffs.ttsPerMinInr).toFixed(4));
   const telephonyCostInr =
     params.direction === 'web_test' ? 0 : Number((durationMin * telRate).toFixed(4));
   const totalCostInr = Number((sttCostInr + llmCostInr + ttsCostInr + telephonyCostInr).toFixed(4));
@@ -165,30 +134,15 @@ export class NativeVoicebotAdapter implements VoiceProviderAdapter {
     override?: Partial<NativeEngineProfile>
   ): NativeEngineProfile {
     const cfg = (ctx.engineConfig || {}) as Partial<NativeEngineProfile>;
-    return {
-      sttDriver:
-        override?.sttDriver ||
-        cfg.sttDriver ||
-        (process.env.NATIVE_VOICEBOT_DEFAULT_STT as NativeEngineProfile['sttDriver']) ||
-        'gemini_transcribe',
-      llmDriver:
-        override?.llmDriver ||
-        cfg.llmDriver ||
-        (process.env.NATIVE_VOICEBOT_DEFAULT_LLM as NativeEngineProfile['llmDriver']) ||
-        'gemini_4_hydrogen',
-      ttsDriver:
-        override?.ttsDriver ||
-        cfg.ttsDriver ||
-        (process.env.NATIVE_VOICEBOT_DEFAULT_TTS as NativeEngineProfile['ttsDriver']) ||
-        'gemini_38_tts',
+    return normalizeEngineProfile({
+      ...cfg,
+      ...override,
       telephonyDriver:
         override?.telephonyDriver ||
         cfg.telephonyDriver ||
         (process.env.NATIVE_VOICEBOT_DEFAULT_TELEPHONY as NativeEngineProfile['telephonyDriver']) ||
         'webrtc',
-      voiceName: override?.voiceName || cfg.voiceName || 'Kore',
-      languageCode: override?.languageCode || cfg.languageCode || 'en-IN',
-    };
+    });
   }
 
   async createAgent(ctx: AdapterContext, input: NormalizedAgentInput): Promise<NormalizedAgent> {
@@ -436,158 +390,22 @@ export class NativeVoicebotAdapter implements VoiceProviderAdapter {
     }
   ): Promise<WebCallTurnResult> {
     const profile = this.resolveProfile(ctx, params.engineProfile);
-    let replyText = '';
+    const { replyText } = await generateAgentReplyTurn({
+      llmDriver: profile.llmDriver,
+      systemPrompt: params.systemPrompt,
+      firstMessage: params.firstMessage,
+      history: params.history,
+      userMessage: params.userMessage,
+      credentials: ctx.credentials,
+    });
 
-    if (profile.llmDriver === 'openai_gpt4o_mini' && (ctx.credentials.openaiApiKey || process.env.OPENAI_API_KEY)) {
-      const apiKey = ctx.credentials.openaiApiKey || process.env.OPENAI_API_KEY;
-      const resp = await fetch('https://api.openai.com/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: 'gpt-4o-mini',
-          messages: [
-            { role: 'system', content: `${params.systemPrompt}\nKeep voice replies concise (2-3 natural spoken sentences).` },
-            ...params.history.map((m) => ({ role: m.role, content: m.text })),
-            { role: 'user', content: params.userMessage },
-          ],
-        }),
-      });
-      if (resp.ok) {
-        const json = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> };
-        replyText = json.choices?.[0]?.message?.content?.trim() || '';
-      }
-    }
-
-    if (!replyText) {
-      if (!process.env.GEMINI_API_KEY) {
-        replyText =
-          'Thank you for confirming. Our specialist will follow up with the requested details shortly.';
-      } else {
-        const transcriptContext = params.history
-          .map((h) => `${h.role === 'assistant' ? 'Agent' : 'Customer'}: ${h.text}`)
-          .join('\n');
-        const contents = `Conversation so far:\n${transcriptContext || `Agent: ${params.firstMessage}`}\nCustomer: ${params.userMessage}\n\nRespond naturally as the voice agent in 1-3 crisp spoken sentences.`;
-        const systemInstruction = `${params.systemPrompt}\nStay strictly in character as a polite enterprise voice agent. Do not output markdown, bullet lists, or stage directions.`;
-
-        for (const modelName of ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const) {
-          try {
-            const response = await ai.models.generateContent({
-              model: modelName,
-              contents,
-              config: { systemInstruction },
-            });
-            const text = response.text?.trim();
-            if (text) {
-              replyText = text;
-              break;
-            }
-          } catch {
-            // Try next fallback model or graceful response below
-          }
-        }
-
-        if (!replyText) {
-          replyText =
-            'Thank you for sharing that. I have noted your request and our team will assist you right away.';
-        }
-      }
-    }
-
-    let audioBase64: string | undefined;
-    let audioMime: string | undefined;
-
-    if (profile.ttsDriver === 'sarvam_bulbul' && (ctx.credentials.sarvamApiKey || process.env.SARVAM_API_KEY)) {
-      try {
-        const sarvamKey = ctx.credentials.sarvamApiKey || process.env.SARVAM_API_KEY || '';
-        const sarvamResp = await fetch('https://api.sarvam.ai/text-to-speech', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'api-subscription-key': sarvamKey,
-          },
-          body: JSON.stringify({
-            inputs: [replyText],
-            target_language_code: profile.languageCode || 'hi-IN',
-            speaker: 'anushka',
-            model: 'bulbul:v2',
-          }),
-        });
-        if (sarvamResp.ok) {
-          const data = (await sarvamResp.json()) as { audios?: string[] };
-          if (data.audios?.[0]) {
-            audioBase64 = data.audios[0];
-            audioMime = 'audio/wav';
-          }
-        }
-      } catch {
-        // Fallback to Gemini TTS below
-      }
-    } else if (profile.ttsDriver === 'murf_studio' && (ctx.credentials.murfApiKey || process.env.MURF_API_KEY)) {
-      try {
-        const murfKey = ctx.credentials.murfApiKey || process.env.MURF_API_KEY || '';
-        const murfResp = await fetch('https://api.murf.ai/v1/speech/generate', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'api-key': murfKey,
-          },
-          body: JSON.stringify({
-            text: replyText,
-            voiceId: 'en-IN-aarav',
-            format: 'WAV',
-          }),
-        });
-        if (murfResp.ok) {
-          const data = (await murfResp.json()) as { encodedAudio?: string };
-          if (data.encodedAudio) {
-            audioBase64 = data.encodedAudio;
-            audioMime = 'audio/wav';
-          }
-        }
-      } catch {
-        // Fallback to Gemini TTS below
-      }
-    }
-
-    if (!audioBase64 && process.env.GEMINI_API_KEY) {
-      try {
-        const voiceName = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'].includes(profile.voiceName)
-          ? profile.voiceName
-          : 'Kore';
-        const ttsResp = await ttsAi.models.generateContent({
-          model: 'gemini-3.8-flash-lite-tts',
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: replyText,
-                  speechMetadata: { style: 'Calm, clear, polite Indian enterprise advisor' },
-                },
-              ],
-            },
-          ],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName },
-              },
-            },
-          },
-        });
-        const inlineData = ttsResp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-        if (inlineData) {
-          audioBase64 = inlineData;
-          audioMime = 'audio/wav';
-        }
-      } catch {
-        // Text reply still succeeds gracefully
-      }
-    }
+    const speech = await synthesizeAgentSpeech({
+      ttsDriver: profile.ttsDriver,
+      voiceName: profile.voiceName,
+      languageCode: profile.languageCode,
+      text: replyText,
+      credentials: ctx.credentials,
+    });
 
     const inputChars =
       params.systemPrompt.length +
@@ -604,9 +422,9 @@ export class NativeVoicebotAdapter implements VoiceProviderAdapter {
 
     return {
       replyText,
-      audioBase64,
-      audioMime,
-      engineSummary: `STT=${profile.sttDriver} | LLM=${profile.llmDriver} | TTS=${profile.ttsDriver}`,
+      audioBase64: speech.audioBase64,
+      audioMime: speech.audioMime,
+      engineSummary: `STT=${profile.sttDriver} | LLM=${profile.llmDriver} | TTS=${profile.ttsDriver} (${speech.voiceUsed})`,
       costMetadata,
     };
   }

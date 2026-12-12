@@ -201,7 +201,8 @@ export const voiceProviders = pgTable('voice_providers', {
   displayName: text('display_name').notNull(),
   kind: text('kind').notNull().default('external'), // native | external
   capabilitiesJson: jsonb('capabilities_json').$type<Record<string, unknown>>().notNull().default({}),
-  status: text('status').notNull().default('active'), // active | stub | sandbox
+  mappingConfigJson: jsonb('mapping_config_json').$type<Record<string, unknown>>().notNull().default({}),
+  status: text('status').notNull().default('active'), // active | sandbox | stub | archived
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
@@ -211,6 +212,7 @@ export const partners = pgTable('partners', {
   displayName: text('display_name').notNull(),
   kind: text('kind').notNull().default('external'),
   capabilitiesJson: jsonb('capabilities_json').$type<Record<string, unknown>>().notNull().default({}),
+  mappingConfigJson: jsonb('mapping_config_json').$type<Record<string, unknown>>().notNull().default({}),
   status: text('status').notNull().default('active'),
   dataClassification: text('data_classification').notNull().default('restricted'),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
@@ -276,6 +278,8 @@ export const agents = pgTable(
       .notNull(),
     externalAgentRef: text('external_agent_ref'), // Server-side only
     name: text('name').notNull(),
+    callType: text('call_type').notNull().default('both'), // inbound | outbound | both
+    specialization: text('specialization').notNull().default('General'),
     voiceLabel: text('voice_label').notNull().default('Kore (Warm Neutral)'),
     language: text('language').notNull().default('en-IN / hi-IN'),
     firstMessage: text('first_message').notNull(),
@@ -283,6 +287,15 @@ export const agents = pgTable(
     activeVersion: integer('active_version').notNull().default(1),
     sourceOfTruth: text('source_of_truth').notNull().default('platform'), // platform | provider
     engineProfileJson: jsonb('engine_profile_json').$type<Record<string, unknown>>().notNull().default({}),
+    enableRag: boolean('enable_rag').notNull().default(false),
+    callDynamicsJson: jsonb('call_dynamics_json').$type<Record<string, unknown>>().notNull().default({}),
+    postCallExtractionJson: jsonb('post_call_extraction_json')
+      .$type<Array<Record<string, unknown>>>()
+      .notNull()
+      .default([]),
+    behaviorConfigJson: jsonb('behavior_config_json').$type<Record<string, unknown>>().notNull().default({}),
+    dictionaryJson: jsonb('dictionary_json').$type<Array<Record<string, unknown>>>().notNull().default([]),
+    actionsConfigJson: jsonb('actions_config_json').$type<Record<string, unknown>>().notNull().default({}),
     syncStatus: text('sync_status').notNull().default('synced'), // synced | pending | failed
     lastSyncedAt: timestamp('last_synced_at', { withTimezone: true }),
     status: text('status').notNull().default('active'), // active | paused | draft
@@ -290,6 +303,33 @@ export const agents = pgTable(
     updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [index('idx_agents_tenant_id').on(table.tenantId)]
+);
+
+// 6b. Agent Knowledge Base Files (RAG Chunks & Document Grounding)
+export const agentKnowledgeFiles = pgTable(
+  'agent_knowledge_files',
+  {
+    id: serial('id').primaryKey(),
+    agentId: integer('agent_id')
+      .references(() => agents.id, { onDelete: 'cascade' })
+      .notNull(),
+    tenantId: integer('tenant_id')
+      .references(() => tenants.id, { onDelete: 'cascade' })
+      .notNull(),
+    fileName: text('file_name').notNull(),
+    mimeType: text('mime_type').notNull().default('text/plain'),
+    sizeBytes: integer('size_bytes').notNull().default(0),
+    charCount: integer('char_count').notNull().default(0),
+    extractedText: text('extracted_text').notNull().default(''),
+    chunksJson: jsonb('chunks_json')
+      .$type<Array<{ index: number; text: string; tokens: string[]; embedding?: number[] }>>()
+      .notNull()
+      .default([]),
+    enabled: boolean('enabled').notNull().default(true),
+    createdByUserId: integer('created_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('idx_akf_tenant_agent').on(table.tenantId, table.agentId)]
 );
 
 // 7. Agent Prompt Versions (Version history, diff, sync & rollback)
@@ -315,6 +355,32 @@ export const agentPromptVersions = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   },
   (table) => [index('idx_apv_agent_id').on(table.agentId)]
+);
+
+// 7b. Public Shareable Web Test Links (No-login voice agent testing)
+export const agentShareLinks = pgTable(
+  'agent_share_links',
+  {
+    id: serial('id').primaryKey(),
+    tenantId: integer('tenant_id')
+      .references(() => tenants.id, { onDelete: 'cascade' })
+      .notNull(),
+    agentId: integer('agent_id')
+      .references(() => agents.id, { onDelete: 'cascade' })
+      .notNull(),
+    createdByUserId: integer('created_by_user_id').references(() => users.id, { onDelete: 'set null' }),
+    label: text('label').notNull().default('Web Test Link'),
+    shareToken: text('share_token').notNull().unique(),
+    passcodeHash: text('passcode_hash'),
+    maxCalls: integer('max_calls'), // null = unlimited
+    usedCalls: integer('used_calls').notNull().default(0),
+    expiresAt: timestamp('expires_at', { withTimezone: true }),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    lastTestedAt: timestamp('last_tested_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+  },
+  (table) => [index('idx_asl_tenant_agent').on(table.tenantId, table.agentId)]
 );
 
 // 8. Custom Lead Field Definitions per Tenant
@@ -697,6 +763,7 @@ export const callLogs = pgTable(
     durationSec: integer('duration_sec').notNull().default(0),
     billableSec: integer('billable_sec').notNull().default(0),
     extractedVarsJson: jsonb('extracted_vars_json').$type<Record<string, unknown>>().notNull().default({}),
+    extractedDataJson: jsonb('extracted_data_json').$type<Record<string, unknown>>().notNull().default({}),
     transcriptEnc: text('transcript_enc').notNull().default(''),
     recordingAudioBase64: text('recording_audio_base64'), // Platform-stored media for preview/signed access
     recordingMime: text('recording_mime').default('audio/wav'),

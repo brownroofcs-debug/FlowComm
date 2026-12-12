@@ -1,6 +1,42 @@
-export type SttDriver = 'gemini_transcribe' | 'sarvam_saarika' | 'openai_whisper';
-export type LlmDriver = 'gemini_4_hydrogen' | 'gemini_4_live' | 'openai_gpt4o_mini';
-export type TtsDriver = 'gemini_38_tts' | 'sarvam_bulbul' | 'murf_studio';
+export type SttDriver =
+  | 'gemini_transcribe'
+  | 'gemini_transcribe_live'
+  | 'sarvam_saarika'
+  | 'deepgram_nova3'
+  | 'deepgram_flux'
+  | 'groq_whisper_turbo'
+  | 'openai_gpt4o_transcribe'
+  | 'openai_whisper'
+  | 'assemblyai_streaming'
+  | 'azure_speech_stt';
+
+export type LlmDriver =
+  | 'gemini_4_live'
+  | 'gemini_4_hydrogen'
+  | 'gemini_35_flash_lite'
+  | 'gemini_4_neon'
+  | 'groq_llama33_70b'
+  | 'groq_llama4_scout'
+  | 'openai_gpt4o_mini'
+  | 'openai_gpt41_mini'
+  | 'anthropic_claude_haiku'
+  | 'anthropic_claude_sonnet'
+  | 'sarvam_m';
+
+export type TtsDriver =
+  | 'gemini_38_tts'
+  | 'gemini_38_flash_tts'
+  | 'sarvam_bulbul'
+  | 'sarvam_bulbul_v4'
+  | 'murf_studio'
+  | 'murf_falcon'
+  | 'elevenlabs_flash_v25'
+  | 'elevenlabs_multilingual_v2'
+  | 'cartesia_sonic2'
+  | 'deepgram_aura2'
+  | 'openai_gpt4o_mini_tts'
+  | 'azure_neural_tts';
+
 export type TelephonyDriver = 'webrtc' | 'sip_trunk';
 export type CallLifecycleDirection = 'outbound' | 'inbound' | 'web_test';
 

@@ -4,7 +4,9 @@ import { and, asc, desc, eq, gte, inArray, isNull, lt, lte, sql } from 'drizzle-
 import { z } from 'zod';
 import { db } from '../../db/index.ts';
 import {
+  agentKnowledgeFiles,
   agentPromptVersions,
+  agentShareLinks,
   agents,
   auditLogs,
   billingStatements,
@@ -39,6 +41,17 @@ import {
   users,
   voiceProviders,
 } from '../../db/schema.ts';
+import {
+  ActionsConfig,
+  AgentStudioPayload,
+  KnowledgeFileSummary,
+  normalizeActionsConfig,
+  normalizeBehaviorConfig,
+  normalizeCallDynamics,
+  normalizeCallType,
+  normalizeDictionary,
+  normalizePostCallExtraction,
+} from '../../shared/agent-studio.ts';
 import { computeNextRunAt } from '../../shared/billing.ts';
 import {
   registerForbiddenWhiteLabelTerms,
@@ -48,11 +61,36 @@ import {
 import { PLATFORM_PERMISSIONS, TENANT_PERMISSIONS } from '../../shared/permissions.ts';
 import { computePromptLineDiff } from '../../shared/prompt-diff.ts';
 import { validatePartnerBaseUrl } from '../adapters/claritel.ts';
-import { getProviderMappingSpecs } from '../adapters/mappings.ts';
+import {
+  getProviderMappingSpecs,
+  removeCustomProviderMapping,
+  syncProviderMappingsFromDb,
+  upsertCustomProviderMapping,
+} from '../adapters/mappings.ts';
 import { calculateNativeCostMetadata } from '../adapters/native-voicebot.ts';
-import { getVoiceAdapter, listRegisteredAdapters, registerPartnerAdapter } from '../adapters/registry.ts';
+import {
+  getVoiceAdapter,
+  listRegisteredAdapters,
+  registerPartnerAdapter,
+  unregisterPartnerAdapter,
+} from '../adapters/registry.ts';
 import { NativeEngineProfile } from '../adapters/types.ts';
 import { listAuthProviders, LocalPasswordProvider } from '../auth/providers.ts';
+import {
+  applyPronunciationDictionary,
+  buildDictionaryPromptHint,
+  buildGeminiFunctionDeclarations,
+  buildKnowledgeChunks,
+  executeMidCallFunction,
+  executePreCallPipeline,
+  executeSafeExternalHttp,
+  extractTextFromUploadedDocument,
+  hydratePromptVariables,
+  retrieveAgentRagContext,
+  runPostCallExtractionAndWebhooks,
+  validateConfiguredExternalUrlSyntax,
+  validateExternalHttpUrlForDispatch,
+} from '../lib/agent-studio-runtime.ts';
 import { auditFromRequest, extractRequestIp, recordAuditLog } from '../lib/audit.ts';
 import { getTenantBillingAndStatements } from '../lib/billing-engine.ts';
 import { ensurePlatformSeeded } from '../lib/bootstrap.ts';
@@ -134,9 +172,60 @@ import {
   requireAuth,
   requireTenantPermission,
 } from '../middleware/auth.ts';
+import {
+  buildAdminDriverCatalog,
+  estimateVoiceStackPerformance,
+  generateAgentReplyTurn,
+  getVoicesForTtsDriver,
+  normalizeEngineProfile,
+  resolveTenantEngineCredentials,
+  SUPPORTED_LLM_DRIVERS,
+  SUPPORTED_STT_DRIVERS,
+  SUPPORTED_TTS_DRIVERS,
+  synthesizeAgentSpeech,
+} from '../lib/voice-catalog.ts';
+import {
+  generateShareToken,
+  hashSharePasscode,
+  reservePublicShareCallSession,
+  resolvePublicShareContext,
+  savePublicShareCallFeedback,
+  serializeShareLinkForWorkspace,
+  signShareUnlockToken,
+  verifySharePasscode,
+} from '../lib/share-links.ts';
 import { createRateLimiter } from '../middleware/rate-limit.ts';
 
 export const apiRouter = Router();
+
+// Express 4 does not catch rejected promises returned by async handlers automatically.
+// Wrap all route registrations so any unexpected async exception flows to Express error middleware as JSON.
+for (const method of ['get', 'post', 'put', 'patch', 'delete'] as const) {
+  const original = apiRouter[method].bind(apiRouter);
+  (apiRouter as unknown as Record<string, (...args: unknown[]) => unknown>)[method] = (
+    pathArg: unknown,
+    ...handlers: unknown[]
+  ) => {
+    const wrappedHandlers = handlers.map((h) => {
+      if (typeof h !== 'function' || h.length === 4) return h;
+      return function wrappedAsyncHandler(
+        req: express.Request,
+        res: express.Response,
+        next: express.NextFunction
+      ) {
+        try {
+          const maybePromise = (h as (...args: unknown[]) => unknown)(req, res, next);
+          if (maybePromise && typeof (maybePromise as Promise<unknown>).catch === 'function') {
+            (maybePromise as Promise<unknown>).catch(next);
+          }
+        } catch (err) {
+          next(err);
+        }
+      };
+    });
+    return (original as (...args: unknown[]) => unknown)(pathArg, ...wrappedHandlers);
+  };
+}
 
 const authRateLimit = createRateLimiter({
   windowMs: 60_000,
@@ -156,6 +245,18 @@ const importRateLimit = createRateLimiter({
   keyPrefix: 'lead_import',
 });
 
+const publicShareRateLimit = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: Math.max(15, Number(process.env.PUBLIC_SHARE_RATE_LIMIT_MAX || 45)),
+  keyPrefix: 'public_share',
+});
+
+const publicPasscodeRateLimit = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: Math.max(5, Number(process.env.PUBLIC_PASSCODE_RATE_LIMIT_MAX || 15)),
+  keyPrefix: 'public_share_passcode',
+});
+
 function isSafeThemeAssetUrl(url: string): boolean {
   const trimmed = (url || '').trim();
   if (!trimmed) return true;
@@ -166,15 +267,40 @@ function isSafeThemeAssetUrl(url: string): boolean {
   return false;
 }
 
+function getConfiguredAppHostname(): string | null {
+  const raw = process.env.APP_URL?.trim();
+  if (!raw || raw === 'MY_APP_URL') return null;
+  try {
+    return new URL(raw).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 function isPlatformHost(hostname: string): boolean {
   const h = hostname.toLowerCase();
-  return (
+  if (
     h === 'localhost' ||
     h === '127.0.0.1' ||
     h === 'app.flowcomm.com' ||
     h === 'flowcomm.com' ||
-    h.endsWith('.run.app')
-  );
+    h.endsWith('.run.app') ||
+    h.endsWith('.ai.studio') ||
+    h.endsWith('.aistudio.google.com')
+  ) {
+    return true;
+  }
+
+  const appHost = getConfiguredAppHostname();
+  if (appHost && h === appHost) {
+    return true;
+  }
+
+  const extra = (process.env.PLATFORM_HOSTNAMES || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  return extra.includes(h);
 }
 
 function pickAllowedBooleanKeys(
@@ -924,30 +1050,487 @@ apiRouter.get('/dashboard', requireAuth, requireTenantPermission('view_reports')
 // ---------------------------------------------------------------------------
 // 3. Agents & Read-Only Prompts (Tenant) + Interactive Web Test Call
 // ---------------------------------------------------------------------------
+function validateActionsConfigUrls(actions: ActionsConfig): { ok: boolean; error?: string } {
+  for (const fn of actions.functions) {
+    if (fn.url && fn.url.trim()) {
+      const check = validateConfiguredExternalUrlSyntax(fn.url);
+      if (!check.ok) return { ok: false, error: `Function "${fn.name}": ${check.error}` };
+    }
+  }
+  if ((actions.preCallPipeline.enabled || actions.preCallPipeline.url.trim()) && actions.preCallPipeline.url.trim()) {
+    const check = validateConfiguredExternalUrlSyntax(actions.preCallPipeline.url);
+    if (!check.ok) return { ok: false, error: `Pre-call Pipeline: ${check.error}` };
+  }
+  if ((actions.postCallWebhook.enabled || actions.postCallWebhook.url.trim()) && actions.postCallWebhook.url.trim()) {
+    const check = validateConfiguredExternalUrlSyntax(actions.postCallWebhook.url);
+    if (!check.ok) return { ok: false, error: `Post-call Webhook: ${check.error}` };
+  }
+  if ((actions.postCallRequest.enabled || actions.postCallRequest.url.trim()) && actions.postCallRequest.url.trim()) {
+    const check = validateConfiguredExternalUrlSyntax(actions.postCallRequest.url);
+    if (!check.ok) return { ok: false, error: `Post-call Request: ${check.error}` };
+  }
+  return { ok: true };
+}
+
+function serializeKnowledgeFileRow(row: typeof agentKnowledgeFiles.$inferSelect): KnowledgeFileSummary {
+  return {
+    id: row.id,
+    fileName: row.fileName,
+    mimeType: row.mimeType,
+    sizeBytes: row.sizeBytes,
+    charCount: row.charCount,
+    chunkCount: Array.isArray(row.chunksJson) ? row.chunksJson.length : 0,
+    enabled: row.enabled,
+    previewText: (row.extractedText || '').slice(0, 220),
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+function serializeAgentStudioPayload(
+  a: typeof agents.$inferSelect,
+  options: { canViewPrompts: boolean; knowledgeFiles?: KnowledgeFileSummary[]; usageType?: string }
+): AgentStudioPayload {
+  // HARD WHITE-LABEL: never expose providerId, externalAgentRef, engineProfileJson, sourceOfTruth, or vendor metadata
+  return {
+    id: a.id,
+    name: sanitizeStringForWhiteLabel(a.name),
+    callType: normalizeCallType(a.callType),
+    specialization: a.specialization || 'General',
+    language: a.language,
+    status: (a.status as 'active' | 'paused' | 'draft') || 'active',
+    voiceLabel: sanitizeStringForWhiteLabel(a.voiceLabel),
+    firstMessage: a.firstMessage,
+    activePromptText: options.canViewPrompts ? a.activePromptText : '',
+    activeVersion: a.activeVersion,
+    enableRag: Boolean(a.enableRag),
+    callDynamics: normalizeCallDynamics(a.callDynamicsJson),
+    postCallExtraction: options.canViewPrompts ? normalizePostCallExtraction(a.postCallExtractionJson) : [],
+    behaviorConfig: normalizeBehaviorConfig(a.behaviorConfigJson),
+    dictionary: options.canViewPrompts ? normalizeDictionary(a.dictionaryJson) : [],
+    actionsConfig: options.canViewPrompts
+      ? normalizeActionsConfig(a.actionsConfigJson)
+      : normalizeActionsConfig({}),
+    ...(options.knowledgeFiles ? { knowledgeFiles: options.knowledgeFiles } : {}),
+    ...(options.usageType ? { usageType: options.usageType } : {}),
+    createdAt: a.createdAt.toISOString(),
+    updatedAt: a.updatedAt.toISOString(),
+  };
+}
+
+function canEditTenantAgentStudio(req: AuthedRequest): boolean {
+  const role = req.auth!.user.systemRole;
+  if (role === 'SUPER_ADMIN' || role === 'PLATFORM_ADMIN' || role === 'TENANT_ADMIN') return true;
+  return Boolean(req.auth!.effectivePermissions.start_pause_stop_campaigns);
+}
+
 apiRouter.get('/agents', requireAuth, async (req: AuthedRequest, res) => {
   const tenantId = req.auth!.effectiveTenantId;
   const canViewPrompts = req.auth!.effectivePermissions.view_prompts;
 
-  const list = await db
-    .select()
-    .from(agents)
-    .where(eq(agents.tenantId, tenantId))
-    .orderBy(desc(agents.updatedAt));
+  const [list, campaignRows, inboundRows] = await Promise.all([
+    db.select().from(agents).where(eq(agents.tenantId, tenantId)).orderBy(desc(agents.updatedAt)),
+    db.select({ agentId: campaigns.agentId }).from(campaigns).where(eq(campaigns.tenantId, tenantId)),
+    db.select({ agentId: inboundRoutes.agentId }).from(inboundRoutes).where(eq(inboundRoutes.tenantId, tenantId)),
+  ]);
+
+  const outboundIds = new Set(campaignRows.map((c) => c.agentId));
+  const inboundIds = new Set(inboundRows.map((r) => r.agentId));
 
   // HARD WHITE-LABEL: strip providerId, externalAgentRef, and engineProfileJson
   res.json({
-    agents: list.map((a) => ({
-      id: a.id,
-      name: a.name,
-      voiceLabel: a.voiceLabel,
-      language: a.language,
-      firstMessage: a.firstMessage,
-      activePromptText: canViewPrompts ? a.activePromptText : null,
-      activeVersion: a.activeVersion,
-      status: a.status,
-      updatedAt: a.updatedAt,
-    })),
+    agents: list.map((a) => {
+      const hasOutbound = outboundIds.has(a.id);
+      const hasInbound = inboundIds.has(a.id);
+      const inferredUsage =
+        hasInbound && hasOutbound
+          ? 'Inbound & Outbound'
+          : hasInbound
+          ? 'Inbound'
+          : hasOutbound
+          ? 'Outbound'
+          : a.callType === 'inbound'
+          ? 'Inbound'
+          : a.callType === 'outbound'
+          ? 'Outbound'
+          : 'Omni-Voice';
+
+      return {
+        id: a.id,
+        name: a.name,
+        callType: normalizeCallType(a.callType),
+        specialization: a.specialization || 'General',
+        enableRag: Boolean(a.enableRag),
+        voiceLabel: a.voiceLabel,
+        language: a.language,
+        firstMessage: a.firstMessage,
+        activePromptText: canViewPrompts ? a.activePromptText : null,
+        activeVersion: a.activeVersion,
+        status: a.status,
+        usageType: inferredUsage,
+        createdAt: a.createdAt,
+        updatedAt: a.updatedAt,
+      };
+    }),
   });
+});
+
+apiRouter.get('/agents/:id', requireAuth, async (req: AuthedRequest, res) => {
+  const tenantId = req.auth!.effectiveTenantId;
+  const agentId = Number(req.params.id);
+  if (!Number.isInteger(agentId) || agentId <= 0) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  }
+
+  const [agent] = await db
+    .select()
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+    .limit(1);
+
+  if (!agent) {
+    return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+  }
+
+  const canViewPrompts = req.auth!.effectivePermissions.view_prompts;
+  const files = canViewPrompts
+    ? await db
+        .select()
+        .from(agentKnowledgeFiles)
+        .where(and(eq(agentKnowledgeFiles.agentId, agent.id), eq(agentKnowledgeFiles.tenantId, tenantId)))
+        .orderBy(desc(agentKnowledgeFiles.createdAt))
+    : [];
+
+  res.json({
+    agent: serializeAgentStudioPayload(agent, {
+      canViewPrompts,
+      knowledgeFiles: files.map(serializeKnowledgeFileRow),
+    }),
+  });
+});
+
+apiRouter.patch('/agents/:id', requireAuth, async (req: AuthedRequest, res) => {
+  if (!canEditTenantAgentStudio(req)) {
+    return res.status(403).json(toWhiteLabelError('FC_FORBIDDEN'));
+  }
+
+  const tenantId = req.auth!.effectiveTenantId;
+  const agentId = Number(req.params.id);
+  if (!Number.isInteger(agentId) || agentId <= 0) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  }
+
+  const [agent] = await db
+    .select()
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+    .limit(1);
+
+  if (!agent) {
+    return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+  }
+
+  const schema = z.object({
+    name: z.string().trim().min(2).max(160).optional(),
+    callType: z.enum(['inbound', 'outbound', 'both']).optional(),
+    specialization: z.string().trim().min(2).max(80).optional(),
+    language: z.string().trim().min(2).max(80).optional(),
+    voiceLabel: z.string().trim().min(1).max(160).optional(),
+    status: z.enum(['active', 'paused', 'draft']).optional(),
+    firstMessage: z.string().trim().min(2).max(2000).optional(),
+    promptText: z.string().trim().min(10).max(100000).optional(),
+    changeNote: z.string().trim().min(2).max(200).optional(),
+    enableRag: z.boolean().optional(),
+    callDynamics: z.record(z.string(), z.unknown()).optional(),
+    postCallExtraction: z.array(z.record(z.string(), z.unknown())).optional(),
+    behaviorConfig: z.record(z.string(), z.unknown()).optional(),
+    dictionary: z.array(z.record(z.string(), z.unknown())).optional(),
+    actionsConfig: z.record(z.string(), z.unknown()).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res
+      .status(400)
+      .json(toWhiteLabelError('FC_VALIDATION_ERROR', formatAgentValidationError(parsed.error)));
+  }
+
+  const nextName = parsed.data.name || agent.name;
+  const nextCallType = parsed.data.callType || normalizeCallType(agent.callType);
+  const nextSpec = parsed.data.specialization || agent.specialization || 'General';
+  const nextLanguage = parsed.data.language || agent.language;
+  const nextVoiceLabel = parsed.data.voiceLabel
+    ? sanitizeStringForWhiteLabel(parsed.data.voiceLabel)
+    : agent.voiceLabel;
+  const nextStatus = parsed.data.status || agent.status;
+  const nextFirstMsg = parsed.data.firstMessage || agent.firstMessage;
+  const nextPrompt = parsed.data.promptText || agent.activePromptText;
+  const nextEnableRag =
+    parsed.data.enableRag !== undefined ? parsed.data.enableRag : Boolean(agent.enableRag);
+
+  const nextDynamics =
+    parsed.data.callDynamics !== undefined
+      ? normalizeCallDynamics(parsed.data.callDynamics)
+      : normalizeCallDynamics(agent.callDynamicsJson);
+  const nextExtraction =
+    parsed.data.postCallExtraction !== undefined
+      ? normalizePostCallExtraction(parsed.data.postCallExtraction)
+      : normalizePostCallExtraction(agent.postCallExtractionJson);
+  const nextBehavior =
+    parsed.data.behaviorConfig !== undefined
+      ? normalizeBehaviorConfig(parsed.data.behaviorConfig)
+      : normalizeBehaviorConfig(agent.behaviorConfigJson);
+  const nextDictionary =
+    parsed.data.dictionary !== undefined
+      ? normalizeDictionary(parsed.data.dictionary)
+      : normalizeDictionary(agent.dictionaryJson);
+  const nextActions =
+    parsed.data.actionsConfig !== undefined
+      ? normalizeActionsConfig(parsed.data.actionsConfig)
+      : normalizeActionsConfig(agent.actionsConfigJson);
+
+  const urlCheck = validateActionsConfigUrls(nextActions);
+  if (!urlCheck.ok) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', urlCheck.error));
+  }
+
+  const promptChanged = nextPrompt !== agent.activePromptText || nextFirstMsg !== agent.firstMessage;
+  const nextVersion = promptChanged ? agent.activeVersion + 1 : agent.activeVersion;
+
+  if (promptChanged) {
+    await db.insert(agentPromptVersions).values({
+      agentId: agent.id,
+      tenantId,
+      version: nextVersion,
+      promptText: nextPrompt,
+      firstMessage: nextFirstMsg,
+      sourceOfTruth: 'platform',
+      changeNote: parsed.data.changeNote || 'Workspace studio update',
+      syncStatus: 'synced',
+      syncError: '',
+      createdByUserId: req.auth!.user.id,
+      syncedAt: new Date(),
+    });
+  }
+
+  const [saved] = await db
+    .update(agents)
+    .set({
+      name: nextName,
+      callType: nextCallType,
+      specialization: nextSpec,
+      language: nextLanguage,
+      voiceLabel: nextVoiceLabel,
+      status: nextStatus,
+      firstMessage: nextFirstMsg,
+      activePromptText: nextPrompt,
+      activeVersion: nextVersion,
+      enableRag: nextEnableRag,
+      callDynamicsJson: nextDynamics as unknown as Record<string, unknown>,
+      postCallExtractionJson: nextExtraction as unknown as Array<Record<string, unknown>>,
+      behaviorConfigJson: nextBehavior as unknown as Record<string, unknown>,
+      dictionaryJson: nextDictionary as unknown as Array<Record<string, unknown>>,
+      actionsConfigJson: nextActions as unknown as Record<string, unknown>,
+      updatedAt: new Date(),
+    })
+    .where(and(eq(agents.id, agent.id), eq(agents.tenantId, tenantId)))
+    .returning();
+
+  await auditFromRequest(req, {
+    tenantId,
+    action: 'TENANT_AGENT_STUDIO_UPDATED',
+    resourceType: 'agent',
+    resourceId: agent.id,
+    metadata: {
+      activeVersion: nextVersion,
+      enableRag: nextEnableRag,
+      extractionFields: nextExtraction.length,
+      dictionaryCount: nextDictionary.length,
+      functionsCount: nextActions.functions.length,
+    },
+  });
+
+  const files = await db
+    .select()
+    .from(agentKnowledgeFiles)
+    .where(and(eq(agentKnowledgeFiles.agentId, agent.id), eq(agentKnowledgeFiles.tenantId, tenantId)))
+    .orderBy(desc(agentKnowledgeFiles.createdAt));
+
+  res.json({
+    agent: serializeAgentStudioPayload(saved, {
+      canViewPrompts: true,
+      knowledgeFiles: files.map(serializeKnowledgeFileRow),
+    }),
+  });
+});
+
+apiRouter.get('/agents/:id/knowledge-files', requireAuth, async (req: AuthedRequest, res) => {
+  if (!req.auth!.effectivePermissions.view_prompts) {
+    return res.status(403).json(toWhiteLabelError('FC_FORBIDDEN'));
+  }
+  const tenantId = req.auth!.effectiveTenantId;
+  const agentId = Number(req.params.id);
+  const [agent] = await db
+    .select({ id: agents.id })
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+    .limit(1);
+  if (!agent) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const files = await db
+    .select()
+    .from(agentKnowledgeFiles)
+    .where(and(eq(agentKnowledgeFiles.agentId, agentId), eq(agentKnowledgeFiles.tenantId, tenantId)))
+    .orderBy(desc(agentKnowledgeFiles.createdAt));
+
+  res.json({ files: files.map(serializeKnowledgeFileRow) });
+});
+
+apiRouter.post('/agents/:id/knowledge-files', requireAuth, async (req: AuthedRequest, res) => {
+  if (!canEditTenantAgentStudio(req)) {
+    return res.status(403).json(toWhiteLabelError('FC_FORBIDDEN'));
+  }
+  const tenantId = req.auth!.effectiveTenantId;
+  const agentId = Number(req.params.id);
+  const [agent] = await db
+    .select({ id: agents.id })
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+    .limit(1);
+  if (!agent) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const schema = z.object({
+    fileName: z.string().trim().min(1).max(180),
+    mimeType: z.string().trim().max(120).optional(),
+    contentText: z.string().max(400_000).optional(),
+    contentBase64: z.string().max(3_200_000).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', 'Invalid knowledge file payload.'));
+  }
+
+  const extracted = extractTextFromUploadedDocument(parsed.data);
+  if (extracted.ok === false) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', extracted.error));
+  }
+
+  const chunks = await buildKnowledgeChunks(extracted.text);
+  const [created] = await db
+    .insert(agentKnowledgeFiles)
+    .values({
+      agentId,
+      tenantId,
+      fileName: parsed.data.fileName,
+      mimeType: parsed.data.mimeType || 'text/plain',
+      sizeBytes: extracted.sizeBytes,
+      charCount: extracted.text.length,
+      extractedText: extracted.text,
+      chunksJson: chunks,
+      enabled: true,
+      createdByUserId: req.auth!.user.id,
+    })
+    .returning();
+
+  await auditFromRequest(req, {
+    tenantId,
+    action: 'AGENT_KNOWLEDGE_FILE_UPLOADED',
+    resourceType: 'agent_knowledge_file',
+    resourceId: created.id,
+    metadata: { agentId, fileName: created.fileName, chunkCount: chunks.length },
+  });
+
+  res.status(201).json({ file: serializeKnowledgeFileRow(created) });
+});
+
+apiRouter.patch('/agents/:id/knowledge-files/:fileId', requireAuth, async (req: AuthedRequest, res) => {
+  if (!canEditTenantAgentStudio(req)) {
+    return res.status(403).json(toWhiteLabelError('FC_FORBIDDEN'));
+  }
+  const tenantId = req.auth!.effectiveTenantId;
+  const agentId = Number(req.params.id);
+  const fileId = Number(req.params.fileId);
+  const schema = z.object({ enabled: z.boolean() });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  }
+
+  const [updated] = await db
+    .update(agentKnowledgeFiles)
+    .set({ enabled: parsed.data.enabled })
+    .where(
+      and(
+        eq(agentKnowledgeFiles.id, fileId),
+        eq(agentKnowledgeFiles.agentId, agentId),
+        eq(agentKnowledgeFiles.tenantId, tenantId)
+      )
+    )
+    .returning();
+
+  if (!updated) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+  res.json({ file: serializeKnowledgeFileRow(updated) });
+});
+
+apiRouter.delete('/agents/:id/knowledge-files/:fileId', requireAuth, async (req: AuthedRequest, res) => {
+  if (!canEditTenantAgentStudio(req)) {
+    return res.status(403).json(toWhiteLabelError('FC_FORBIDDEN'));
+  }
+  const tenantId = req.auth!.effectiveTenantId;
+  const agentId = Number(req.params.id);
+  const fileId = Number(req.params.fileId);
+
+  const [deleted] = await db
+    .delete(agentKnowledgeFiles)
+    .where(
+      and(
+        eq(agentKnowledgeFiles.id, fileId),
+        eq(agentKnowledgeFiles.agentId, agentId),
+        eq(agentKnowledgeFiles.tenantId, tenantId)
+      )
+    )
+    .returning({ id: agentKnowledgeFiles.id });
+
+  if (!deleted) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+  res.json({ deleted: true, id: deleted.id });
+});
+
+apiRouter.post('/agents/:id/actions/test', requireAuth, async (req: AuthedRequest, res) => {
+  if (!canEditTenantAgentStudio(req)) {
+    return res.status(403).json(toWhiteLabelError('FC_FORBIDDEN'));
+  }
+  const tenantId = req.auth!.effectiveTenantId;
+  const agentId = Number(req.params.id);
+  const [agent] = await db
+    .select({ id: agents.id })
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+    .limit(1);
+  if (!agent) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const schema = z.object({
+    url: z.string().trim().min(1).max(500),
+    method: z.enum(['GET', 'POST', 'PUT']).default('POST'),
+    headersJson: z.record(z.string(), z.string()).optional(),
+    body: z.string().max(10_000).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', 'Invalid endpoint URL or payload.'));
+  }
+
+  const check = await validateExternalHttpUrlForDispatch(parsed.data.url);
+  if (!check.ok) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', check.error));
+  }
+
+  const result = await executeSafeExternalHttp({
+    url: parsed.data.url,
+    method: parsed.data.method,
+    headers: parsed.data.headersJson,
+    body: parsed.data.body,
+    timeoutMs: 5000,
+  });
+
+  res.json(result);
 });
 
 apiRouter.post('/agents/:id/web-test-call', requireAuth, async (req: AuthedRequest, res) => {
@@ -958,6 +1541,8 @@ apiRouter.post('/agents/:id/web-test-call', requireAuth, async (req: AuthedReque
       .max(30)
       .default([]),
     saveLog: z.boolean().default(false),
+    mode: z.enum(['webrtc', 'chat']).optional(),
+    variables: z.record(z.string(), z.unknown()).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
@@ -993,25 +1578,114 @@ apiRouter.post('/agents/:id/web-test-call', requireAuth, async (req: AuthedReque
     : {};
 
   try {
-    const adapter = getVoiceAdapter(provider?.code || 'native_voicebot');
-    const result = await adapter.startWebCall(
-      {
-        tenantId,
-        credentials,
-        engineConfig: {
+    const baseVars: Record<string, unknown> = {
+      agent_name: agent.name,
+      customer_name: req.auth!.user.name,
+      ...(parsed.data.variables || {}),
+    };
+    const preCall = await executePreCallPipeline({
+      actionsConfig: agent.actionsConfigJson,
+      baseVariables: baseVars,
+    });
+    const hydratedPrompt = hydratePromptVariables(agent.activePromptText, preCall.variables);
+    const hydratedFirstMsg = hydratePromptVariables(agent.firstMessage, preCall.variables);
+    const dictionary = normalizeDictionary(agent.dictionaryJson);
+    const dictHint = buildDictionaryPromptHint(dictionary);
+    const behaviorCfg = normalizeBehaviorConfig(agent.behaviorConfigJson);
+    const ragHits = agent.enableRag
+      ? await retrieveAgentRagContext({
+          agentId: agent.id,
+          tenantId,
+          queryText: parsed.data.userMessage,
+          topK: 3,
+        })
+      : [];
+    const ragSnippets = ragHits.map((h) => `[${h.fileName}] ${h.text}`);
+    const toolDeclarations = buildGeminiFunctionDeclarations(agent.actionsConfigJson, agent.behaviorConfigJson);
+    const fillerChoices = behaviorCfg.advanceSettings.fillerWords
+      ? behaviorCfg.advanceSettings.fillerChoices.length > 0
+        ? behaviorCfg.advanceSettings.fillerChoices
+        : undefined
+      : undefined;
+    const invokedTools: string[] = [];
+
+    let replyText = '';
+    let audioBase64: string | undefined;
+    let audioMime: string | undefined;
+
+    if (!provider || provider.code === 'native_voicebot') {
+      const profile = normalizeEngineProfile(
+        {
           ...(providerCfg?.engineConfigJson || {}),
           ...(agent.engineProfileJson || {}),
         },
-      },
-      {
-        systemPrompt: agent.activePromptText,
-        firstMessage: agent.firstMessage,
+        agent.language
+      );
+      const llmRes = await generateAgentReplyTurn({
+        llmDriver: profile.llmDriver,
+        systemPrompt: hydratedPrompt,
+        firstMessage: hydratedFirstMsg,
         history: parsed.data.history,
         userMessage: parsed.data.userMessage,
-        engineProfile: agent.engineProfileJson as Record<string, never>,
-      }
-    );
+        credentials,
+        ragSnippets,
+        dictionaryHint: dictHint,
+        languageHint: agent.language,
+        fillerChoices,
+        toolDeclarations,
+        thinkingDepth: behaviorCfg.advanceSettings.thinkingDepth,
+        onToolCall: async (name: string, args: Record<string, unknown>) => {
+          invokedTools.push(name);
+          const exec = await executeMidCallFunction({
+            actionsConfigRaw: agent.actionsConfigJson,
+            behaviorConfigRaw: agent.behaviorConfigJson,
+            toolName: name,
+            args,
+          });
+          return exec.ok ? exec.data : { error: exec.error || 'Tool error' };
+        },
+      });
+      replyText = llmRes.replyText;
+      const spokenText = applyPronunciationDictionary(replyText, dictionary);
+      const speech = await synthesizeAgentSpeech({
+        ttsDriver: profile.ttsDriver,
+        voiceName: profile.voiceName,
+        languageCode: profile.languageCode,
+        text: spokenText,
+        credentials,
+      });
+      audioBase64 = speech.audioBase64;
+      audioMime = speech.audioMime;
+    } else {
+      const adapter = getVoiceAdapter(provider.code);
+      const augmentedPrompt = [
+        hydratedPrompt,
+        ...(ragSnippets.length > 0 ? ['', 'Knowledge Grounding:', ...ragSnippets] : []),
+        ...(dictHint ? ['', dictHint] : []),
+      ].join('\n');
+      const result = await adapter.startWebCall(
+        {
+          tenantId,
+          credentials,
+          engineConfig: {
+            ...(providerCfg?.engineConfigJson || {}),
+            ...(agent.engineProfileJson || {}),
+          },
+        },
+        {
+          systemPrompt: augmentedPrompt,
+          firstMessage: hydratedFirstMsg,
+          history: parsed.data.history,
+          userMessage: parsed.data.userMessage,
+          engineProfile: agent.engineProfileJson as Record<string, never>,
+        }
+      );
+      replyText = result.replyText;
+      audioBase64 = result.audioBase64;
+      audioMime = result.audioMime;
+    }
 
+    let extractedData: Record<string, unknown> | undefined;
     if (parsed.data.saveLog) {
       const fullTranscript = [
         ...parsed.data.history.map((m, i) => ({
@@ -1020,8 +1694,9 @@ apiRouter.post('/agents/:id/web-test-call', requireAuth, async (req: AuthedReque
           atSec: i * 8,
         })),
         { speaker: 'customer', text: parsed.data.userMessage, atSec: parsed.data.history.length * 8 + 4 },
-        { speaker: 'agent', text: result.replyText, atSec: parsed.data.history.length * 8 + 9 },
+        { speaker: 'agent', text: replyText, atSec: parsed.data.history.length * 8 + 9 },
       ];
+      const sourceTag = parsed.data.mode === 'webrtc' ? 'studio_webrtc_test' : 'web_chat_test';
       const [savedLog] = await db
         .insert(callLogs)
         .values({
@@ -1030,12 +1705,22 @@ apiRouter.post('/agents/:id/web-test-call', requireAuth, async (req: AuthedReque
           direction: 'web_test',
           leadName: `${req.auth!.user.name} (Test Call)`,
           phoneE164Enc: encryptField('+910000000000'),
-          phoneMasked: 'Web Test Session',
+          phoneMasked: parsed.data.mode === 'webrtc' ? 'WebRTC Test' : 'Web Chat Test',
           status: 'completed',
           disposition: 'Test Call',
           durationSec: fullTranscript.length * 6,
           billableSec: 0,
           transcriptEnc: encryptField(JSON.stringify(fullTranscript)),
+          ...(audioBase64
+            ? {
+                recordingAudioBase64: audioBase64.slice(0, 6_000_000),
+                recordingMime: audioMime || 'audio/wav',
+              }
+            : {}),
+          extractedVarsJson: {
+            source: sourceTag,
+            ...(parsed.data.variables || {}),
+          },
           isTestCall: true,
           tenantChargeInr: '0.0000',
           gstInr: '0.0000',
@@ -1044,27 +1729,304 @@ apiRouter.post('/agents/:id/web-test-call', requireAuth, async (req: AuthedReque
         })
         .returning({ id: callLogs.id });
 
+      const postRes = await runPostCallExtractionAndWebhooks({
+        callId: savedLog.id,
+        tenantId,
+        agentName: agent.name,
+        postCallExtractionRaw: agent.postCallExtractionJson,
+        actionsConfigRaw: agent.actionsConfigJson,
+        transcript: fullTranscript,
+        leadName: `${req.auth!.user.name} (Test Call)`,
+        disposition: 'Test Call',
+        durationSec: fullTranscript.length * 6,
+      }).catch(() => ({ extractedData: {} }));
+      extractedData = postRes.extractedData;
+
       await auditFromRequest(req, {
         tenantId,
         action: 'WEB_TEST_CALL_SAVED',
         resourceType: 'call_log',
         resourceId: savedLog.id,
-        metadata: { agentId: agent.id, isTestCall: true, billableSec: 0 },
+        metadata: { agentId: agent.id, isTestCall: true, billableSec: 0, source: sourceTag },
       });
     }
 
     // HARD WHITE-LABEL: strip engineSummary before returning to tenant
     res.json({
-      replyText: sanitizeStringForWhiteLabel(result.replyText),
-      audioBase64: result.audioBase64,
-      audioMime: result.audioMime,
+      replyText: sanitizeStringForWhiteLabel(replyText),
+      audioBase64,
+      audioMime,
       isTestCall: true,
       excludedFromBilling: true,
+      ragSources: ragHits.map((h) => ({ fileName: h.fileName, snippet: h.text.slice(0, 140) })),
+      invokedTools,
+      ...(extractedData && Object.keys(extractedData).length > 0 ? { extractedData } : {}),
     });
   } catch (err) {
     console.error('Web test call error:', err);
     return res.status(502).json(toWhiteLabelError('FC_VOICE_DISPATCH_UNAVAILABLE'));
   }
+});
+
+// ---------------------------------------------------------------------------
+// 3b. Shareable No-Login Web Test Links (Workspace Management + Public API)
+// ---------------------------------------------------------------------------
+apiRouter.get('/agents/:id/share-links', requireAuth, async (req: AuthedRequest, res) => {
+  const tenantId = req.auth!.effectiveTenantId;
+  const agentId = Number(req.params.id);
+  if (!Number.isInteger(agentId) || agentId <= 0) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  }
+
+  const [agent] = await db
+    .select({ id: agents.id })
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+    .limit(1);
+  if (!agent) {
+    return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+  }
+
+  const rows = await db
+    .select()
+    .from(agentShareLinks)
+    .where(and(eq(agentShareLinks.tenantId, tenantId), eq(agentShareLinks.agentId, agentId)))
+    .orderBy(desc(agentShareLinks.createdAt))
+    .limit(50);
+
+  res.json({
+    links: rows.map(serializeShareLinkForWorkspace),
+  });
+});
+
+apiRouter.post(
+  '/agents/:id/share-links',
+  requireAuth,
+  requireTenantPermission('start_pause_stop_campaigns'),
+  async (req: AuthedRequest, res) => {
+    const schema = z.object({
+      label: z.string().trim().min(1).max(80).optional(),
+      expiresInHours: z.number().positive().max(8760).nullable().optional(),
+      maxCalls: z.number().int().min(1).max(10_000).nullable().optional(),
+      passcode: z.string().trim().max(32).optional(),
+    });
+    const parsed = schema.safeParse(req.body || {});
+    if (!parsed.success) {
+      return res
+        .status(400)
+        .json(toWhiteLabelError('FC_VALIDATION_ERROR', 'Invalid share link configuration.'));
+    }
+    if (parsed.data.passcode && parsed.data.passcode.length > 0 && parsed.data.passcode.length < 4) {
+      return res
+        .status(400)
+        .json(toWhiteLabelError('FC_VALIDATION_ERROR', 'Optional passcode must be at least 4 characters.'));
+    }
+
+    const tenantId = req.auth!.effectiveTenantId;
+    const agentId = Number(req.params.id);
+    if (!Number.isInteger(agentId) || agentId <= 0) {
+      return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+    }
+
+    const [agent] = await db
+      .select({ id: agents.id, name: agents.name })
+      .from(agents)
+      .where(and(eq(agents.id, agentId), eq(agents.tenantId, tenantId)))
+      .limit(1);
+    if (!agent) {
+      return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+    }
+
+    const shareToken = generateShareToken();
+    const expiresAt =
+      parsed.data.expiresInHours !== undefined && parsed.data.expiresInHours !== null
+        ? new Date(Date.now() + parsed.data.expiresInHours * 3600_000)
+        : null;
+    const passcodeHash =
+      parsed.data.passcode && parsed.data.passcode.length >= 4
+        ? hashSharePasscode(parsed.data.passcode)
+        : null;
+
+    const [created] = await db
+      .insert(agentShareLinks)
+      .values({
+        tenantId,
+        agentId: agent.id,
+        createdByUserId: req.auth!.user.id,
+        label: sanitizeStringForWhiteLabel(parsed.data.label || `${agent.name} Web Test`),
+        shareToken,
+        passcodeHash,
+        maxCalls: parsed.data.maxCalls ?? null,
+        expiresAt,
+      })
+      .returning();
+
+    await auditFromRequest(req, {
+      tenantId,
+      action: 'AGENT_SHARE_LINK_CREATED',
+      resourceType: 'agent_share_link',
+      resourceId: created.id,
+      metadata: {
+        agentId: agent.id,
+        hasPasscode: Boolean(passcodeHash),
+        maxCalls: created.maxCalls,
+        expiresAt: created.expiresAt,
+      },
+    });
+
+    res.status(201).json({
+      link: serializeShareLinkForWorkspace(created),
+    });
+  }
+);
+
+apiRouter.delete(
+  '/agents/:id/share-links/:linkId',
+  requireAuth,
+  requireTenantPermission('start_pause_stop_campaigns'),
+  async (req: AuthedRequest, res) => {
+    const tenantId = req.auth!.effectiveTenantId;
+    const agentId = Number(req.params.id);
+    const linkId = Number(req.params.linkId);
+    if (!Number.isInteger(agentId) || !Number.isInteger(linkId)) {
+      return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+    }
+
+    const now = new Date();
+    const [revoked] = await db
+      .update(agentShareLinks)
+      .set({ revokedAt: now, updatedAt: now })
+      .where(
+        and(
+          eq(agentShareLinks.id, linkId),
+          eq(agentShareLinks.agentId, agentId),
+          eq(agentShareLinks.tenantId, tenantId),
+          isNull(agentShareLinks.revokedAt)
+        )
+      )
+      .returning();
+
+    if (!revoked) {
+      return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+    }
+
+    await auditFromRequest(req, {
+      tenantId,
+      action: 'AGENT_SHARE_LINK_REVOKED',
+      resourceType: 'agent_share_link',
+      resourceId: revoked.id,
+      metadata: { agentId },
+    });
+
+    res.json({ link: serializeShareLinkForWorkspace(revoked) });
+  }
+);
+
+// Public unauthenticated endpoints for external shareable web voice tests
+apiRouter.get('/public/share/:token', publicShareRateLimit, async (req, res) => {
+  const resolved = await resolvePublicShareContext(req.params.token);
+  if (!resolved.found) {
+    return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND', 'Shareable test link not found.'));
+  }
+  res.json(resolved.publicPayload);
+});
+
+apiRouter.post('/public/share/:token/verify', publicPasscodeRateLimit, async (req, res) => {
+  const schema = z.object({ passcode: z.string().min(1).max(64) });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', 'Enter a valid passcode.'));
+  }
+
+  const resolved = await resolvePublicShareContext(req.params.token);
+  if (!resolved.found) {
+    return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND', 'Shareable test link not found.'));
+  }
+  if (resolved.status !== 'active') {
+    return res
+      .status(403)
+      .json(toWhiteLabelError('FC_FORBIDDEN', 'This shareable test link is no longer active.'));
+  }
+
+  const { linkRow } = resolved;
+  if (!linkRow.passcodeHash) {
+    return res.json({
+      verified: true,
+      unlockToken: signShareUnlockToken(linkRow.shareToken, linkRow.id),
+    });
+  }
+
+  if (!verifySharePasscode(parsed.data.passcode, linkRow.passcodeHash)) {
+    return res.status(401).json(toWhiteLabelError('FC_AUTH_REQUIRED', 'Incorrect passcode.'));
+  }
+
+  res.json({
+    verified: true,
+    unlockToken: signShareUnlockToken(linkRow.shareToken, linkRow.id),
+  });
+});
+
+apiRouter.post('/public/share/:token/session', publicShareRateLimit, async (req, res) => {
+  const schema = z.object({
+    unlockToken: z.string().max(512).optional(),
+    testerName: z.string().trim().max(80).optional(),
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  }
+
+  const result = await reservePublicShareCallSession({
+    shareToken: req.params.token,
+    unlockToken: parsed.data.unlockToken,
+    testerName: parsed.data.testerName,
+  });
+
+  if (!result.ok) {
+    return res.status(result.statusCode).json(toWhiteLabelError('FC_FORBIDDEN', result.error));
+  }
+
+  res.status(201).json({
+    callId: result.callId,
+    wsTicket: result.wsTicket,
+    agent: result.agent,
+    remainingCalls: result.remainingCalls,
+    usedCalls: result.usedCalls,
+    maxCalls: result.maxCalls,
+    isTestCall: true,
+    excludedFromBilling: true,
+  });
+});
+
+apiRouter.post('/public/share/:token/calls/:callId/feedback', publicShareRateLimit, async (req, res) => {
+  const callId = Number(req.params.callId);
+  if (!Number.isInteger(callId) || callId <= 0) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  }
+
+  const schema = z.object({
+    testerName: z.string().trim().max(80).optional(),
+    rating: z.number().int().min(1).max(5).optional(),
+    comment: z.string().trim().max(600).optional(),
+  });
+  const parsed = schema.safeParse(req.body || {});
+  if (!parsed.success) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  }
+
+  const result = await savePublicShareCallFeedback({
+    shareToken: req.params.token,
+    callId,
+    testerName: parsed.data.testerName,
+    rating: parsed.data.rating,
+    comment: parsed.data.comment,
+  });
+
+  if (!result.ok) {
+    return res.status(result.statusCode).json(toWhiteLabelError('FC_NOT_FOUND', result.error));
+  }
+
+  res.json({ ok: true });
 });
 
 // ---------------------------------------------------------------------------
@@ -1500,6 +2462,106 @@ apiRouter.get('/leads/import/:jobId/errors.csv', requireAuth, requireTenantPermi
   return res.send(job.errorReportCsv || 'row_number,raw_phone,category,reason\n');
 });
 
+apiRouter.post('/leads', requireAuth, requireTenantPermission('edit_leads'), async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    listId: z.number().int().positive(),
+    fullName: z.string().min(1).max(120),
+    phone: z.string().min(6).max(30),
+    defaultCountryCode: z.string().regex(/^\+\d{1,4}$/).default('+91'),
+    customData: z.record(z.string(), z.unknown()).default({}),
+    tags: z.array(z.string().min(1).max(40)).max(20).default([]),
+    dndFlag: z.boolean().default(false),
+    optOutFlag: z.boolean().default(false),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+
+  const tenantId = req.auth!.effectiveTenantId;
+  const [targetList] = await db
+    .select()
+    .from(leadLists)
+    .where(and(eq(leadLists.id, parsed.data.listId), eq(leadLists.tenantId, tenantId)))
+    .limit(1);
+  if (!targetList) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const e164 = normalizePhoneE164(parsed.data.phone, parsed.data.defaultCountryCode);
+  if (!e164) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', 'Invalid phone number format.'));
+  }
+
+  const pHash = hmacPhoneHash(e164);
+  const masked = maskPhoneNumber(e164);
+
+  const [dncHit] = await db
+    .select()
+    .from(dncOptOuts)
+    .where(and(eq(dncOptOuts.tenantId, tenantId), eq(dncOptOuts.phoneHash, pHash)))
+    .limit(1);
+
+  const fieldDefs = await db
+    .select()
+    .from(leadFieldDefinitions)
+    .where(eq(leadFieldDefinitions.tenantId, tenantId));
+
+  const nextCustomData = { ...(parsed.data.customData || {}) };
+  for (const def of fieldDefs) {
+    const resCheck = validateAndCoerceCustomField(def, nextCustomData[def.fieldKey]);
+    if (!resCheck.ok) {
+      return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', resCheck.reason));
+    }
+    if (resCheck.value !== undefined) nextCustomData[def.fieldKey] = resCheck.value;
+  }
+
+  const isSuppressed = Boolean(dncHit || parsed.data.dndFlag || parsed.data.optOutFlag);
+  const [created] = await db
+    .insert(leads)
+    .values({
+      tenantId,
+      listId: targetList.id,
+      fullName: parsed.data.fullName.trim(),
+      phoneE164Enc: encryptField(e164),
+      phoneMasked: masked,
+      phoneHash: pHash,
+      customDataJson: nextCustomData,
+      tagsJson: Array.from(new Set(parsed.data.tags.map((t) => t.trim()).filter(Boolean))),
+      dndFlag: Boolean(dncHit || parsed.data.dndFlag),
+      optOutFlag: parsed.data.optOutFlag,
+      status: isSuppressed ? 'suppressed' : 'pending',
+    })
+    .returning();
+
+  await db
+    .update(leadLists)
+    .set({
+      totalRows: targetList.totalRows + 1,
+      validRows: targetList.validRows + 1,
+    })
+    .where(eq(leadLists.id, targetList.id));
+
+  await auditFromRequest(req, {
+    tenantId,
+    action: 'LEAD_CREATED',
+    resourceType: 'lead',
+    resourceId: created.id,
+    after: { listId: created.listId, fullName: created.fullName, phoneMasked: created.phoneMasked, status: created.status },
+  });
+
+  res.status(201).json({
+    lead: {
+      id: created.id,
+      listId: created.listId,
+      fullName: created.fullName,
+      phoneDisplay: created.phoneMasked,
+      customDataJson: created.customDataJson,
+      tagsJson: created.tagsJson,
+      dndFlag: created.dndFlag,
+      optOutFlag: created.optOutFlag,
+      status: created.status,
+      createdAt: created.createdAt,
+    },
+  });
+});
+
 apiRouter.patch('/leads/:id', requireAuth, requireTenantPermission('edit_leads'), async (req: AuthedRequest, res) => {
   const leadId = Number(req.params.id);
   if (!Number.isInteger(leadId) || leadId <= 0) {
@@ -1507,12 +2569,15 @@ apiRouter.patch('/leads/:id', requireAuth, requireTenantPermission('edit_leads')
   }
 
   const schema = z.object({
+    listId: z.number().int().positive().optional(),
     fullName: z.string().min(1).max(120).optional(),
+    phone: z.string().min(6).max(30).optional(),
+    defaultCountryCode: z.string().regex(/^\+\d{1,4}$/).default('+91'),
     customData: z.record(z.string(), z.unknown()).optional(),
     tags: z.array(z.string().min(1).max(40)).max(20).optional(),
     dndFlag: z.boolean().optional(),
     optOutFlag: z.boolean().optional(),
-    status: z.enum(['pending', 'dialed', 'completed', 'suppressed']).optional(),
+    status: z.enum(['pending', 'dialed', 'completed', 'suppressed', 'archived']).optional(),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
@@ -1524,6 +2589,38 @@ apiRouter.patch('/leads/:id', requireAuth, requireTenantPermission('edit_leads')
     .where(and(eq(leads.id, leadId), eq(leads.tenantId, tenantId)))
     .limit(1);
   if (!before) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  let nextListId = before.listId;
+  if (parsed.data.listId !== undefined && parsed.data.listId !== before.listId) {
+    const [destList] = await db
+      .select({ id: leadLists.id })
+      .from(leadLists)
+      .where(and(eq(leadLists.id, parsed.data.listId), eq(leadLists.tenantId, tenantId)))
+      .limit(1);
+    if (!destList) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+    nextListId = destList.id;
+  }
+
+  let phoneEnc = before.phoneE164Enc;
+  let phoneMaskedVal = before.phoneMasked;
+  let phoneHashVal = before.phoneHash;
+  let dndFromRegistry = false;
+
+  if (parsed.data.phone !== undefined && parsed.data.phone.trim()) {
+    const e164 = normalizePhoneE164(parsed.data.phone, parsed.data.defaultCountryCode);
+    if (!e164) {
+      return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', 'Invalid phone number format.'));
+    }
+    phoneEnc = encryptField(e164);
+    phoneMaskedVal = maskPhoneNumber(e164);
+    phoneHashVal = hmacPhoneHash(e164);
+    const [dncHit] = await db
+      .select({ id: dncOptOuts.id })
+      .from(dncOptOuts)
+      .where(and(eq(dncOptOuts.tenantId, tenantId), eq(dncOptOuts.phoneHash, phoneHashVal)))
+      .limit(1);
+    dndFromRegistry = Boolean(dncHit);
+  }
 
   let nextCustomData = before.customDataJson;
   if (parsed.data.customData !== undefined) {
@@ -1542,16 +2639,21 @@ apiRouter.patch('/leads/:id', requireAuth, requireTenantPermission('edit_leads')
   }
 
   const nextOptOut = parsed.data.optOutFlag ?? before.optOutFlag;
-  const nextDnd = parsed.data.dndFlag ?? before.dndFlag;
-  const nextStatus = nextOptOut || nextDnd ? 'suppressed' : parsed.data.status ?? before.status;
+  const nextDnd = dndFromRegistry || (parsed.data.dndFlag ?? before.dndFlag);
+  const nextStatus =
+    parsed.data.status === 'archived'
+      ? 'archived'
+      : nextOptOut || nextDnd
+      ? 'suppressed'
+      : parsed.data.status ?? before.status;
 
   if ((parsed.data.optOutFlag === true || parsed.data.dndFlag === true) && !before.optOutFlag && !before.dndFlag) {
     await db
       .insert(dncOptOuts)
       .values({
         tenantId,
-        phoneHash: before.phoneHash,
-        phoneMasked: before.phoneMasked,
+        phoneHash: phoneHashVal,
+        phoneMasked: phoneMaskedVal,
         source: 'user_opt_out',
         reason: 'Lead marked opted out',
       })
@@ -1561,7 +2663,11 @@ apiRouter.patch('/leads/:id', requireAuth, requireTenantPermission('edit_leads')
   const [updated] = await db
     .update(leads)
     .set({
-      ...(parsed.data.fullName !== undefined ? { fullName: parsed.data.fullName } : {}),
+      listId: nextListId,
+      ...(parsed.data.fullName !== undefined ? { fullName: parsed.data.fullName.trim() } : {}),
+      phoneE164Enc: phoneEnc,
+      phoneMasked: phoneMaskedVal,
+      phoneHash: phoneHashVal,
       customDataJson: nextCustomData,
       ...(parsed.data.tags !== undefined ? { tagsJson: Array.from(new Set(parsed.data.tags)) } : {}),
       dndFlag: nextDnd,
@@ -1577,8 +2683,8 @@ apiRouter.patch('/leads/:id', requireAuth, requireTenantPermission('edit_leads')
     action: 'LEAD_UPDATED',
     resourceType: 'lead',
     resourceId: updated.id,
-    before: { status: before.status, dndFlag: before.dndFlag, optOutFlag: before.optOutFlag, tags: before.tagsJson },
-    after: { status: updated.status, dndFlag: updated.dndFlag, optOutFlag: updated.optOutFlag, tags: updated.tagsJson },
+    before: { status: before.status, listId: before.listId, dndFlag: before.dndFlag, optOutFlag: before.optOutFlag, tags: before.tagsJson },
+    after: { status: updated.status, listId: updated.listId, dndFlag: updated.dndFlag, optOutFlag: updated.optOutFlag, tags: updated.tagsJson },
   });
 
   res.json({
@@ -1594,6 +2700,181 @@ apiRouter.patch('/leads/:id', requireAuth, requireTenantPermission('edit_leads')
       status: updated.status,
     },
   });
+});
+
+apiRouter.delete('/leads/:id', requireAuth, requireTenantPermission('edit_leads'), async (req: AuthedRequest, res) => {
+  const leadId = Number(req.params.id);
+  if (!Number.isInteger(leadId) || leadId <= 0) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  }
+
+  const tenantId = req.auth!.effectiveTenantId;
+  const [existing] = await db
+    .select()
+    .from(leads)
+    .where(and(eq(leads.id, leadId), eq(leads.tenantId, tenantId)))
+    .limit(1);
+  if (!existing) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const mode = String(req.query.mode || (req.body as Record<string, unknown> | undefined)?.mode || '').toLowerCase();
+  const force = req.query.force === 'true' || (req.body as Record<string, unknown> | undefined)?.force === true;
+
+  const [callRefs, activeJobs] = await Promise.all([
+    db.select({ id: callLogs.id }).from(callLogs).where(and(eq(callLogs.tenantId, tenantId), eq(callLogs.leadId, leadId))).limit(100),
+    db
+      .select({ id: campaignDispatchJobs.id })
+      .from(campaignDispatchJobs)
+      .where(and(eq(campaignDispatchJobs.tenantId, tenantId), eq(campaignDispatchJobs.leadId, leadId)))
+      .limit(100),
+  ]);
+
+  if (mode === 'archive') {
+    const [archived] = await db
+      .update(leads)
+      .set({ status: 'archived', updatedAt: new Date() })
+      .where(and(eq(leads.id, leadId), eq(leads.tenantId, tenantId)))
+      .returning();
+    await auditFromRequest(req, {
+      tenantId,
+      action: 'LEAD_ARCHIVED',
+      resourceType: 'lead',
+      resourceId: leadId,
+      before: { status: existing.status },
+      after: { status: 'archived' },
+    });
+    return res.json({ archived: true, lead: archived });
+  }
+
+  const depCount = callRefs.length + activeJobs.length;
+  if (depCount > 0 && !force) {
+    return res.status(409).json({
+      error: `This lead has ${callRefs.length} call record(s) and ${activeJobs.length} dispatch job(s). Archive to preserve history or delete permanently.`,
+      code: 'FC_HAS_DEPENDENCIES',
+      canArchive: true,
+      allowForceDelete: true,
+      dependencyCount: depCount,
+      dependencySummary: { calls: callRefs.length, jobs: activeJobs.length },
+    });
+  }
+
+  await db.delete(leads).where(and(eq(leads.id, leadId), eq(leads.tenantId, tenantId)));
+  await auditFromRequest(req, {
+    tenantId,
+    action: 'LEAD_DELETED',
+    resourceType: 'lead',
+    resourceId: leadId,
+    before: { fullName: existing.fullName, phoneMasked: existing.phoneMasked },
+  });
+
+  res.json({ deleted: true, id: leadId });
+});
+
+apiRouter.patch('/leads/lists/:id', requireAuth, requireTenantPermission('edit_leads'), async (req: AuthedRequest, res) => {
+  const listId = Number(req.params.id);
+  if (!Number.isInteger(listId) || listId <= 0) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  }
+
+  const schema = z.object({
+    name: z.string().min(2).max(120).optional(),
+    status: z.enum(['ready', 'archived']).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+
+  const tenantId = req.auth!.effectiveTenantId;
+  const [before] = await db
+    .select()
+    .from(leadLists)
+    .where(and(eq(leadLists.id, listId), eq(leadLists.tenantId, tenantId)))
+    .limit(1);
+  if (!before) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const [updated] = await db
+    .update(leadLists)
+    .set({
+      ...(parsed.data.name !== undefined ? { name: parsed.data.name.trim() } : {}),
+      ...(parsed.data.status !== undefined ? { status: parsed.data.status } : {}),
+    })
+    .where(and(eq(leadLists.id, listId), eq(leadLists.tenantId, tenantId)))
+    .returning();
+
+  await auditFromRequest(req, {
+    tenantId,
+    action: 'LEAD_LIST_UPDATED',
+    resourceType: 'lead_list',
+    resourceId: updated.id,
+    before: { name: before.name, status: before.status },
+    after: { name: updated.name, status: updated.status },
+  });
+
+  res.json({ list: updated });
+});
+
+apiRouter.delete('/leads/lists/:id', requireAuth, requireTenantPermission('edit_leads'), async (req: AuthedRequest, res) => {
+  const listId = Number(req.params.id);
+  if (!Number.isInteger(listId) || listId <= 0) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  }
+
+  const tenantId = req.auth!.effectiveTenantId;
+  const [existing] = await db
+    .select()
+    .from(leadLists)
+    .where(and(eq(leadLists.id, listId), eq(leadLists.tenantId, tenantId)))
+    .limit(1);
+  if (!existing) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const mode = String(req.query.mode || (req.body as Record<string, unknown> | undefined)?.mode || '').toLowerCase();
+  const force = req.query.force === 'true' || (req.body as Record<string, unknown> | undefined)?.force === true;
+
+  if (mode === 'archive') {
+    const [archived] = await db
+      .update(leadLists)
+      .set({ status: 'archived' })
+      .where(and(eq(leadLists.id, listId), eq(leadLists.tenantId, tenantId)))
+      .returning();
+    await auditFromRequest(req, {
+      tenantId,
+      action: 'LEAD_LIST_ARCHIVED',
+      resourceType: 'lead_list',
+      resourceId: listId,
+      before: { status: existing.status },
+      after: { status: 'archived' },
+    });
+    return res.json({ archived: true, list: archived });
+  }
+
+  const [campRefs, leadRows] = await Promise.all([
+    db.select({ id: campaigns.id }).from(campaigns).where(and(eq(campaigns.tenantId, tenantId), eq(campaigns.listId, listId))),
+    db.select({ id: leads.id }).from(leads).where(and(eq(leads.tenantId, tenantId), eq(leads.listId, listId))),
+  ]);
+
+  const hasCampaigns = campRefs.length > 0;
+  const depCount = campRefs.length + leadRows.length;
+  if (depCount > 0 && (!force || hasCampaigns)) {
+    return res.status(409).json({
+      error: hasCampaigns
+        ? `This lead list is used by ${campRefs.length} campaign(s) and contains ${leadRows.length} lead(s). Archive the list instead.`
+        : `This list contains ${leadRows.length} lead(s). Archive it to preserve leads or delete the list and all its leads permanently.`,
+      code: 'FC_HAS_DEPENDENCIES',
+      canArchive: true,
+      allowForceDelete: !hasCampaigns,
+      dependencyCount: depCount,
+      dependencySummary: { campaigns: campRefs.length, leads: leadRows.length },
+    });
+  }
+
+  await db.delete(leadLists).where(and(eq(leadLists.id, listId), eq(leadLists.tenantId, tenantId)));
+  await auditFromRequest(req, {
+    tenantId,
+    action: 'LEAD_LIST_DELETED',
+    resourceType: 'lead_list',
+    resourceId: listId,
+    before: { name: existing.name, totalRows: existing.totalRows },
+  });
+
+  res.json({ deleted: true, id: listId });
 });
 
 apiRouter.post('/leads/bulk-edit', requireAuth, requireTenantPermission('edit_leads'), async (req: AuthedRequest, res) => {
@@ -1879,6 +3160,48 @@ apiRouter.post('/leads/dnc/rescan', requireAuth, requireTenantPermission('edit_l
   res.json({ scannedLeads: tenantLeads.length, newlySuppressed: flaggedCount });
 });
 
+apiRouter.patch('/leads/dnc/:id', requireAuth, requireTenantPermission('edit_leads'), async (req: AuthedRequest, res) => {
+  const dncId = Number(req.params.id);
+  if (!Number.isInteger(dncId) || dncId <= 0) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  }
+
+  const schema = z.object({
+    source: z.enum(['admin', 'user_opt_out', 'dnd']).optional(),
+    reason: z.string().min(2).max(200).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+
+  const tenantId = req.auth!.effectiveTenantId;
+  const [before] = await db
+    .select()
+    .from(dncOptOuts)
+    .where(and(eq(dncOptOuts.id, dncId), eq(dncOptOuts.tenantId, tenantId)))
+    .limit(1);
+  if (!before) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const [updated] = await db
+    .update(dncOptOuts)
+    .set({
+      ...(parsed.data.source !== undefined ? { source: parsed.data.source } : {}),
+      ...(parsed.data.reason !== undefined ? { reason: parsed.data.reason.trim() } : {}),
+    })
+    .where(and(eq(dncOptOuts.id, dncId), eq(dncOptOuts.tenantId, tenantId)))
+    .returning();
+
+  await auditFromRequest(req, {
+    tenantId,
+    action: 'DND_OPT_OUT_UPDATED',
+    resourceType: 'dnc_opt_out',
+    resourceId: updated.phoneMasked,
+    before: { source: before.source, reason: before.reason },
+    after: { source: updated.source, reason: updated.reason },
+  });
+
+  res.json({ entry: updated });
+});
+
 apiRouter.delete('/leads/dnc/:id', requireAuth, requireTenantPermission('edit_leads'), async (req: AuthedRequest, res) => {
   const dncId = Number(req.params.id);
   if (!Number.isInteger(dncId) || dncId <= 0) {
@@ -2030,6 +3353,9 @@ apiRouter.patch('/campaigns/:id', requireAuth, requireTenantPermission('start_pa
 
   const schema = z.object({
     name: z.string().min(2).max(120).optional(),
+    agentId: z.number().int().positive().optional(),
+    listId: z.number().int().positive().optional(),
+    status: z.enum(['draft', 'paused', 'stopped', 'archived']).optional(),
     callingWindowStart: z.string().regex(/^\d{2}:\d{2}$/).optional(),
     callingWindowEnd: z.string().regex(/^\d{2}:\d{2}$/).optional(),
     callingDays: z.array(z.enum(VALID_CALL_DAYS)).min(1).optional(),
@@ -2053,10 +3379,32 @@ apiRouter.patch('/campaigns/:id', requireAuth, requireTenantPermission('start_pa
     .limit(1);
   if (!before) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
 
+  if (parsed.data.agentId !== undefined && parsed.data.agentId !== before.agentId) {
+    const [agent] = await db
+      .select({ id: agents.id })
+      .from(agents)
+      .where(and(eq(agents.id, parsed.data.agentId), eq(agents.tenantId, tenantId)))
+      .limit(1);
+    if (!agent) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+  }
+
+  if (parsed.data.listId !== undefined && parsed.data.listId !== before.listId) {
+    const [listRow] = await db
+      .select({ id: leadLists.id })
+      .from(leadLists)
+      .where(and(eq(leadLists.id, parsed.data.listId), eq(leadLists.tenantId, tenantId)))
+      .limit(1);
+    if (!listRow) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+  }
+
+  const nextEpoch = before.controlEpoch + 1;
   const [updated] = await db
     .update(campaigns)
     .set({
       ...(parsed.data.name !== undefined ? { name: parsed.data.name.trim() } : {}),
+      ...(parsed.data.agentId !== undefined ? { agentId: parsed.data.agentId } : {}),
+      ...(parsed.data.listId !== undefined ? { listId: parsed.data.listId } : {}),
+      ...(parsed.data.status !== undefined ? { status: parsed.data.status } : {}),
       ...(parsed.data.callingWindowStart !== undefined ? { callingWindowStart: parsed.data.callingWindowStart } : {}),
       ...(parsed.data.callingWindowEnd !== undefined ? { callingWindowEnd: parsed.data.callingWindowEnd } : {}),
       ...(parsed.data.callingDays !== undefined ? { callingDaysJson: parsed.data.callingDays } : {}),
@@ -2070,10 +3418,17 @@ apiRouter.patch('/campaigns/:id', requireAuth, requireTenantPermission('start_pa
       ...(parsed.data.scheduledStartAt !== undefined
         ? { scheduledStartAt: parsed.data.scheduledStartAt ? new Date(parsed.data.scheduledStartAt) : null }
         : {}),
+      controlEpoch: nextEpoch,
       updatedAt: new Date(),
     })
     .where(and(eq(campaigns.id, campaignId), eq(campaigns.tenantId, tenantId)))
     .returning();
+
+  if (parsed.data.status === 'archived' || parsed.data.status === 'stopped') {
+    await haltCampaignDispatchJobs(campaignId, tenantId, 'stop');
+  } else if (parsed.data.status === 'paused') {
+    await haltCampaignDispatchJobs(campaignId, tenantId, 'pause');
+  }
 
   await auditFromRequest(req, {
     tenantId,
@@ -2081,11 +3436,19 @@ apiRouter.patch('/campaigns/:id', requireAuth, requireTenantPermission('start_pa
     resourceType: 'campaign',
     resourceId: updated.id,
     before: {
+      name: before.name,
+      agentId: before.agentId,
+      listId: before.listId,
+      status: before.status,
       callingWindowStart: before.callingWindowStart,
       callingWindowEnd: before.callingWindowEnd,
       concurrencyCap: before.concurrencyCap,
     },
     after: {
+      name: updated.name,
+      agentId: updated.agentId,
+      listId: updated.listId,
+      status: updated.status,
       callingWindowStart: updated.callingWindowStart,
       callingWindowEnd: updated.callingWindowEnd,
       concurrencyCap: updated.concurrencyCap,
@@ -2093,6 +3456,87 @@ apiRouter.patch('/campaigns/:id', requireAuth, requireTenantPermission('start_pa
   });
 
   res.json({ campaign: updated });
+});
+
+apiRouter.delete('/campaigns/:id', requireAuth, requireTenantPermission('start_pause_stop_campaigns'), async (req: AuthedRequest, res) => {
+  const campaignId = Number(req.params.id);
+  if (!Number.isInteger(campaignId) || campaignId <= 0) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  }
+
+  const tenantId = req.auth!.effectiveTenantId;
+  const [existing] = await db
+    .select()
+    .from(campaigns)
+    .where(and(eq(campaigns.id, campaignId), eq(campaigns.tenantId, tenantId)))
+    .limit(1);
+  if (!existing) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const mode = String(req.query.mode || (req.body as Record<string, unknown> | undefined)?.mode || '').toLowerCase();
+  const force = req.query.force === 'true' || (req.body as Record<string, unknown> | undefined)?.force === true;
+
+  if (mode === 'archive') {
+    await haltCampaignDispatchJobs(campaignId, tenantId, 'stop');
+    const [archived] = await db
+      .update(campaigns)
+      .set({ status: 'archived', controlEpoch: existing.controlEpoch + 1, updatedAt: new Date() })
+      .where(and(eq(campaigns.id, campaignId), eq(campaigns.tenantId, tenantId)))
+      .returning();
+
+    await auditFromRequest(req, {
+      tenantId,
+      action: 'CAMPAIGN_ARCHIVED',
+      resourceType: 'campaign',
+      resourceId: campaignId,
+      before: { status: existing.status },
+      after: { status: 'archived' },
+    });
+
+    return res.json({ archived: true, campaign: archived });
+  }
+
+  const [callRefs, jobRefs] = await Promise.all([
+    db.select({ id: callLogs.id }).from(callLogs).where(and(eq(callLogs.tenantId, tenantId), eq(callLogs.campaignId, campaignId))).limit(500),
+    db
+      .select({ id: campaignDispatchJobs.id })
+      .from(campaignDispatchJobs)
+      .where(and(eq(campaignDispatchJobs.tenantId, tenantId), eq(campaignDispatchJobs.campaignId, campaignId)))
+      .limit(500),
+  ]);
+
+  const isRunning = existing.status === 'running';
+  const depCount = callRefs.length + jobRefs.length;
+  if ((isRunning || depCount > 0) && !force) {
+    return res.status(409).json({
+      error: isRunning
+        ? 'Pause or archive this running campaign before deleting it.'
+        : `This campaign has ${callRefs.length} recorded call(s) and ${jobRefs.length} dispatch job(s). Archive it to preserve reporting links, or delete it permanently.`,
+      code: 'FC_HAS_DEPENDENCIES',
+      canArchive: true,
+      allowForceDelete: !isRunning,
+      dependencyCount: depCount,
+      dependencySummary: { calls: callRefs.length, jobs: jobRefs.length },
+    });
+  }
+
+  if (isRunning) {
+    return res
+      .status(400)
+      .json(toWhiteLabelError('FC_VALIDATION_ERROR', 'Pause or archive a running campaign before permanent deletion.'));
+  }
+
+  await haltCampaignDispatchJobs(campaignId, tenantId, 'stop');
+  await db.delete(campaigns).where(and(eq(campaigns.id, campaignId), eq(campaigns.tenantId, tenantId)));
+
+  await auditFromRequest(req, {
+    tenantId,
+    action: 'CAMPAIGN_DELETED',
+    resourceType: 'campaign',
+    resourceId: campaignId,
+    before: { name: existing.name, status: existing.status },
+  });
+
+  res.json({ deleted: true, id: campaignId });
 });
 
 apiRouter.post('/campaigns/:id/control', requireAuth, requireTenantPermission('start_pause_stop_campaigns'), async (req: AuthedRequest, res) => {
@@ -2706,6 +4150,7 @@ apiRouter.patch('/inbound/:id', requireAuth, requireTenantPermission('start_paus
   }
 
   const schema = z.object({
+    didNumber: z.string().min(6).max(20).optional(),
     label: z.string().min(2).max(100).optional(),
     agentId: z.number().int().positive().optional(),
     businessHoursStart: z.string().regex(/^\d{2}:\d{2}$/).optional(),
@@ -2739,6 +4184,7 @@ apiRouter.patch('/inbound/:id', requireAuth, requireTenantPermission('start_paus
   const [updated] = await db
     .update(inboundRoutes)
     .set({
+      ...(parsed.data.didNumber !== undefined ? { didNumber: parsed.data.didNumber.trim() } : {}),
       ...(parsed.data.label !== undefined ? { label: parsed.data.label.trim() } : {}),
       ...(parsed.data.agentId !== undefined ? { agentId: parsed.data.agentId } : {}),
       ...(parsed.data.businessHoursStart !== undefined ? { businessHoursStart: parsed.data.businessHoursStart } : {}),
@@ -2758,8 +4204,8 @@ apiRouter.patch('/inbound/:id', requireAuth, requireTenantPermission('start_paus
     action: 'INBOUND_ROUTE_UPDATED',
     resourceType: 'inbound_route',
     resourceId: updated.id,
-    before: { active: before.active, agentId: before.agentId, fallbackAction: before.fallbackAction },
-    after: { active: updated.active, agentId: updated.agentId, fallbackAction: updated.fallbackAction },
+    before: { didNumber: before.didNumber, active: before.active, agentId: before.agentId, fallbackAction: before.fallbackAction },
+    after: { didNumber: updated.didNumber, active: updated.active, agentId: updated.agentId, fallbackAction: updated.fallbackAction },
   });
 
   res.json({ route: updated });
@@ -2772,6 +4218,23 @@ apiRouter.delete('/inbound/:id', requireAuth, requireTenantPermission('start_pau
   }
 
   const tenantId = req.auth!.effectiveTenantId;
+  const mode = String(req.query.mode || (req.body as Record<string, unknown> | undefined)?.mode || '').toLowerCase();
+  if (mode === 'archive') {
+    const [archived] = await db
+      .update(inboundRoutes)
+      .set({ active: false, updatedAt: new Date() })
+      .where(and(eq(inboundRoutes.id, routeId), eq(inboundRoutes.tenantId, tenantId)))
+      .returning();
+    if (!archived) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+    await auditFromRequest(req, {
+      tenantId,
+      action: 'INBOUND_ROUTE_ARCHIVED',
+      resourceType: 'inbound_route',
+      resourceId: archived.id,
+    });
+    return res.json({ archived: true, route: archived });
+  }
+
   const [deleted] = await db
     .delete(inboundRoutes)
     .where(and(eq(inboundRoutes.id, routeId), eq(inboundRoutes.tenantId, tenantId)))
@@ -2909,6 +4372,15 @@ apiRouter.patch('/followups/templates/:id', requireAuth, requireTenantPermission
     .where(and(eq(followupTemplates.id, tplId), eq(followupTemplates.tenantId, tenantId)))
     .returning();
 
+  await auditFromRequest(req, {
+    tenantId,
+    action: 'FOLLOWUP_TEMPLATE_UPDATED',
+    resourceType: 'followup_template',
+    resourceId: updated.id,
+    before: { name: before.name, channel: before.channel, active: before.active },
+    after: { name: updated.name, channel: updated.channel, active: updated.active },
+  });
+
   res.json({ template: updated });
 });
 
@@ -2918,13 +4390,68 @@ apiRouter.delete('/followups/templates/:id', requireAuth, requireTenantPermissio
     return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
   }
   const tenantId = req.auth!.effectiveTenantId;
-  const [deleted] = await db
-    .delete(followupTemplates)
+  const [existing] = await db
+    .select()
+    .from(followupTemplates)
     .where(and(eq(followupTemplates.id, tplId), eq(followupTemplates.tenantId, tenantId)))
-    .returning();
-  if (!deleted) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+    .limit(1);
+  if (!existing) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
 
-  res.json({ deleted: true, id: deleted.id });
+  const mode = String(req.query.mode || (req.body as Record<string, unknown> | undefined)?.mode || '').toLowerCase();
+  const force = req.query.force === 'true' || (req.body as Record<string, unknown> | undefined)?.force === true;
+
+  if (mode === 'archive') {
+    const [archived] = await db
+      .update(followupTemplates)
+      .set({ active: false })
+      .where(and(eq(followupTemplates.id, tplId), eq(followupTemplates.tenantId, tenantId)))
+      .returning();
+    await auditFromRequest(req, {
+      tenantId,
+      action: 'FOLLOWUP_TEMPLATE_ARCHIVED',
+      resourceType: 'followup_template',
+      resourceId: tplId,
+    });
+    return res.json({ archived: true, template: archived });
+  }
+
+  const msgRefs = await db
+    .select({ id: followupMessages.id })
+    .from(followupMessages)
+    .where(and(eq(followupMessages.tenantId, tenantId), eq(followupMessages.templateId, tplId)))
+    .limit(500);
+
+  if (msgRefs.length > 0 && !force) {
+    return res.status(409).json({
+      error: `This template has ${msgRefs.length} dispatched message(s). Pause/archive it to retain message history links, or delete permanently.`,
+      code: 'FC_HAS_DEPENDENCIES',
+      canArchive: true,
+      allowForceDelete: true,
+      dependencyCount: msgRefs.length,
+      dependencySummary: { messages: msgRefs.length },
+    });
+  }
+
+  if (msgRefs.length > 0 && force) {
+    await db
+      .update(followupMessages)
+      .set({ templateId: null })
+      .where(and(eq(followupMessages.tenantId, tenantId), eq(followupMessages.templateId, tplId)));
+  }
+
+  await db
+    .delete(followupTemplates)
+    .where(and(eq(followupTemplates.id, tplId), eq(followupTemplates.tenantId, tenantId)));
+
+  await auditFromRequest(req, {
+    tenantId,
+    action: 'FOLLOWUP_TEMPLATE_DELETED',
+    resourceType: 'followup_template',
+    resourceId: tplId,
+    before: { name: existing.name, channel: existing.channel },
+  });
+
+  res.json({ deleted: true, id: tplId });
 });
 
 apiRouter.post('/followups/dispatch', requireAuth, requireTenantPermission('start_pause_stop_campaigns'), async (req: AuthedRequest, res) => {
@@ -3034,23 +4561,36 @@ apiRouter.get('/calls', requireAuth, requireTenantPermission('view_reports'), as
     });
   }
   const includeTests = req.query.includeTests === 'true';
+  const channel =
+    typeof req.query.channel === 'string' &&
+    ['telephony', 'webrtc', 'chat', 'all'].includes(req.query.channel.trim())
+      ? (req.query.channel.trim() as 'telephony' | 'webrtc' | 'chat' | 'all')
+      : null;
   const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
   const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : '';
   const dispositionFilter = typeof req.query.disposition === 'string' ? req.query.disposition.trim() : '';
   const directionFilter = typeof req.query.direction === 'string' ? req.query.direction.trim() : '';
   const campaignFilter = req.query.campaignId ? Number(req.query.campaignId) : 0;
+  const agentFilter = req.query.agentId ? Number(req.query.agentId) : 0;
   const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : '';
   const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : '';
 
   const page = Math.max(1, Number(req.query.page) || 1);
-  const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize) || 25));
+  const pageSize = Math.min(100, Math.max(1, Number(req.query.pageSize) || 20));
 
   const conds = [eq(callLogs.tenantId, tenantId)];
-  if (!includeTests) conds.push(eq(callLogs.isTestCall, false));
+  if (channel === 'telephony') {
+    conds.push(eq(callLogs.isTestCall, false));
+  } else if (channel === 'webrtc' || channel === 'chat') {
+    conds.push(eq(callLogs.direction, 'web_test'));
+  } else if (!includeTests && channel !== 'all') {
+    conds.push(eq(callLogs.isTestCall, false));
+  }
   if (statusFilter) conds.push(eq(callLogs.status, statusFilter));
   if (dispositionFilter) conds.push(eq(callLogs.disposition, dispositionFilter));
   if (directionFilter) conds.push(eq(callLogs.direction, directionFilter));
   if (campaignFilter > 0) conds.push(eq(callLogs.campaignId, campaignFilter));
+  if (agentFilter > 0) conds.push(eq(callLogs.agentId, agentFilter));
   if (dateFrom) {
     const df = new Date(`${dateFrom}T00:00:00.000+05:30`);
     if (!Number.isNaN(df.getTime())) conds.push(gte(callLogs.startedAt, df));
@@ -3060,46 +4600,99 @@ apiRouter.get('/calls', requireAuth, requireTenantPermission('view_reports'), as
     if (!Number.isNaN(dt.getTime())) conds.push(lte(callLogs.startedAt, dt));
   }
 
-  const [rows, tenantAgents, tenantCampaigns] = await Promise.all([
+  const [rows, allTenantCallsForCounts, tenantAgents, tenantCampaigns, followupRows] = await Promise.all([
     db.select().from(callLogs).where(and(...conds)).orderBy(desc(callLogs.startedAt)).limit(2000),
+    db
+      .select({
+        direction: callLogs.direction,
+        isTestCall: callLogs.isTestCall,
+        extractedVarsJson: callLogs.extractedVarsJson,
+      })
+      .from(callLogs)
+      .where(eq(callLogs.tenantId, tenantId))
+      .limit(5000),
     db.select().from(agents).where(eq(agents.tenantId, tenantId)),
     db.select().from(campaigns).where(eq(campaigns.tenantId, tenantId)),
+    db
+      .select()
+      .from(followupMessages)
+      .where(eq(followupMessages.tenantId, tenantId))
+      .orderBy(desc(followupMessages.createdAt))
+      .limit(500),
   ]);
 
   const agentMap = new Map(tenantAgents.map((a) => [a.id, a.name]));
   const campMap = new Map(tenantCampaigns.map((c) => [c.id, c.name]));
 
-  const mapped = rows.map((c) => {
+  const channelFilteredRows = rows.filter((c) => {
+    const src = String((c.extractedVarsJson as Record<string, unknown> | null)?.source || '');
+    if (channel === 'telephony') return c.direction !== 'web_test';
+    if (channel === 'webrtc') return c.direction === 'web_test' && src !== 'web_chat_test';
+    if (channel === 'chat') return c.direction === 'web_test' && src === 'web_chat_test';
+    return true;
+  });
+
+  const channelCounts = {
+    telephony: allTenantCallsForCounts.filter((c) => !c.isTestCall && c.direction !== 'web_test').length,
+    webrtc: allTenantCallsForCounts.filter(
+      (c) => c.direction === 'web_test' && String((c.extractedVarsJson as Record<string, unknown> | null)?.source || '') !== 'web_chat_test'
+    ).length,
+    chat:
+      allTenantCallsForCounts.filter(
+        (c) => c.direction === 'web_test' && String((c.extractedVarsJson as Record<string, unknown> | null)?.source || '') === 'web_chat_test'
+      ).length + followupRows.length,
+  };
+
+  const mapped = channelFilteredRows.map((c) => {
     const phoneDisplay = unmask ? decryptField(c.phoneE164Enc) : c.phoneMasked;
-    const agentName = agentMap.get(c.agentId) || 'Voice Agent';
-    const campaignName = c.campaignId ? campMap.get(c.campaignId) || `Campaign #${c.campaignId}` : 'Inbound / Direct';
+    const agentName = sanitizeStringForWhiteLabel(agentMap.get(c.agentId) || 'Voice Agent');
+    const campaignName = sanitizeStringForWhiteLabel(
+      c.campaignId ? campMap.get(c.campaignId) || `Campaign #${c.campaignId}` : 'Inbound / Direct'
+    );
+    const vars = (c.extractedVarsJson || {}) as Record<string, unknown>;
+    const src = typeof vars.source === 'string' ? vars.source : c.direction;
+    const rowChannel = c.direction === 'web_test' ? (src === 'web_chat_test' ? 'chat' : 'webrtc') : 'telephony';
+    const escalated =
+      vars.escalated === true ||
+      vars.transfer_requested === true ||
+      /escalat/i.test(c.disposition) ||
+      /escalat/i.test(c.dispositionReason || '');
+
     return {
       id: c.id,
       campaignId: c.campaignId,
       campaignName,
       agentId: c.agentId,
       agentName,
+      channel: rowChannel,
+      source: sanitizeStringForWhiteLabel(src),
+      shareLinkLabel: typeof vars.shareLinkLabel === 'string' ? sanitizeStringForWhiteLabel(vars.shareLinkLabel) : null,
+      testerRating: typeof vars.testerRating === 'number' ? vars.testerRating : null,
       direction: c.direction,
-      leadName: c.leadName,
+      leadName: sanitizeStringForWhiteLabel(c.leadName),
       phoneDisplay,
       status: c.status,
-      disposition: c.disposition,
-      providerDisposition: c.providerDisposition,
-      dispositionReason: c.dispositionReason,
+      disposition: sanitizeStringForWhiteLabel(c.disposition),
+      providerDisposition: c.providerDisposition ? sanitizeStringForWhiteLabel(c.providerDisposition) : null,
+      dispositionReason: c.dispositionReason ? sanitizeStringForWhiteLabel(c.dispositionReason) : '',
+      escalated,
       manualOverride: c.manualOverride,
       durationSec: c.durationSec,
       billableSec: c.billableSec,
-      extractedVarsJson: c.extractedVarsJson,
-      summary: buildCallSummary({
-        leadName: c.leadName,
-        direction: c.direction,
-        status: c.status,
-        disposition: c.disposition,
-        dispositionReason: c.dispositionReason,
-        durationSec: c.durationSec,
-        extractedVars: c.extractedVarsJson || {},
-      }),
+      extractedVarsJson: vars,
+      summary: sanitizeStringForWhiteLabel(
+        buildCallSummary({
+          leadName: c.leadName,
+          direction: c.direction,
+          status: c.status,
+          disposition: c.disposition,
+          dispositionReason: c.dispositionReason,
+          durationSec: c.durationSec,
+          extractedVars: vars,
+        })
+      ),
       isTestCall: c.isTestCall,
+      recordingAvailable: Boolean(c.recordingAudioBase64 || c.recordingStorageKey || c.status === 'completed'),
       tenantChargeInr: req.auth!.tenant.showUsageToTenant ? c.tenantChargeInr : null,
       gstInr: req.auth!.tenant.showUsageToTenant ? c.gstInr : null,
       startedAt: c.startedAt,
@@ -3116,7 +4709,8 @@ apiRouter.get('/calls', requireAuth, requireTenantPermission('view_reports'), as
           c.phoneDisplay.toLowerCase().includes(q) ||
           c.agentName.toLowerCase().includes(q) ||
           c.campaignName.toLowerCase().includes(q) ||
-          c.disposition.toLowerCase().includes(q)
+          c.disposition.toLowerCase().includes(q) ||
+          (c.shareLinkLabel || '').toLowerCase().includes(q)
       )
     : mapped;
 
@@ -3126,14 +4720,41 @@ apiRouter.get('/calls', requireAuth, requireTenantPermission('view_reports'), as
   const start = (safePage - 1) * pageSize;
   const paginated = filtered.slice(start, start + pageSize);
 
+  const sanitizedChatMessages =
+    channel === 'chat'
+      ? followupRows
+          .filter((m) => {
+            if (!q) return true;
+            return (
+              m.channel.toLowerCase().includes(q) ||
+              m.recipientMasked.toLowerCase().includes(q) ||
+              m.renderedBody.toLowerCase().includes(q) ||
+              m.status.toLowerCase().includes(q)
+            );
+          })
+          .map((m) => ({
+            id: m.id,
+            callId: m.callId,
+            channel: m.channel,
+            recipientMasked: m.recipientMasked,
+            renderedBody: sanitizeStringForWhiteLabel(m.renderedBody),
+            status: m.status,
+            costInr: req.auth!.tenant.showUsageToTenant ? m.costInr : null,
+            createdAt: m.createdAt,
+          }))
+      : [];
+
   res.json({
     calls: paginated,
+    chatMessages: sanitizedChatMessages,
+    channelCounts,
     total,
     page: safePage,
     pageSize,
     totalPages,
     filterOptions: {
-      campaigns: tenantCampaigns.map((c) => ({ id: c.id, name: c.name })),
+      agents: tenantAgents.map((a) => ({ id: a.id, name: sanitizeStringForWhiteLabel(a.name) })),
+      campaigns: tenantCampaigns.map((c) => ({ id: c.id, name: sanitizeStringForWhiteLabel(c.name) })),
       dispositions: Array.from(new Set(mapped.map((m) => m.disposition))).filter(Boolean),
     },
   });
@@ -3157,7 +4778,16 @@ apiRouter.get('/calls/:id', requireAuth, requireTenantPermission('view_reports')
   let decodedTranscript: Array<{ speaker: string; text: string; atSec: number }> = [];
   if (call.transcriptEnc) {
     try {
-      decodedTranscript = JSON.parse(decryptField(call.transcriptEnc) || '[]');
+      const rawTurns = JSON.parse(decryptField(call.transcriptEnc) || '[]') as Array<{
+        speaker: string;
+        text: string;
+        atSec: number;
+      }>;
+      decodedTranscript = rawTurns.map((t) => ({
+        speaker: t.speaker,
+        text: sanitizeStringForWhiteLabel(t.text || ''),
+        atSec: t.atSec,
+      }));
     } catch {
       decodedTranscript = [];
     }
@@ -3178,36 +4808,79 @@ apiRouter.get('/calls/:id', requireAuth, requireTenantPermission('view_reports')
     .where(and(eq(agents.id, call.agentId), eq(agents.tenantId, tenantId)))
     .limit(1);
 
-  const summary = buildCallSummary({
-    leadName: call.leadName,
-    direction: call.direction,
-    status: call.status,
-    disposition: call.disposition,
-    dispositionReason: call.dispositionReason,
-    durationSec: call.durationSec,
-    extractedVars: call.extractedVarsJson || {},
-    transcript: canTranscript ? decodedTranscript : null,
-  });
+  // Fetch recent related interactions (same lead phone or same agent) for History tab
+  const historyRows = await db
+    .select({
+      id: callLogs.id,
+      direction: callLogs.direction,
+      status: callLogs.status,
+      disposition: callLogs.disposition,
+      durationSec: callLogs.durationSec,
+      leadName: callLogs.leadName,
+      startedAt: callLogs.startedAt,
+      isTestCall: callLogs.isTestCall,
+    })
+    .from(callLogs)
+    .where(
+      and(
+        eq(callLogs.tenantId, tenantId),
+        call.leadId
+          ? eq(callLogs.leadId, call.leadId)
+          : call.phoneMasked && call.phoneMasked !== 'Shared Web Link'
+          ? eq(callLogs.phoneMasked, call.phoneMasked)
+          : eq(callLogs.agentId, call.agentId)
+      )
+    )
+    .orderBy(desc(callLogs.startedAt))
+    .limit(12);
+
+  const vars = (call.extractedVarsJson || {}) as Record<string, unknown>;
+  const src = typeof vars.source === 'string' ? vars.source : call.direction;
+  const rowChannel = call.direction === 'web_test' ? (src === 'web_chat_test' ? 'chat' : 'webrtc') : 'telephony';
+  const escalated =
+    vars.escalated === true ||
+    vars.transfer_requested === true ||
+    /escalat/i.test(call.disposition) ||
+    /escalat/i.test(call.dispositionReason || '');
+
+  const summary = sanitizeStringForWhiteLabel(
+    buildCallSummary({
+      leadName: call.leadName,
+      direction: call.direction,
+      status: call.status,
+      disposition: call.disposition,
+      dispositionReason: call.dispositionReason,
+      durationSec: call.durationSec,
+      extractedVars: vars,
+      transcript: canTranscript ? decodedTranscript : null,
+    })
+  );
 
   res.json({
     call: {
       id: call.id,
       campaignId: call.campaignId,
-      campaignName,
-      agentName: ag?.name || 'Voice Agent',
+      campaignName: sanitizeStringForWhiteLabel(campaignName),
+      agentId: call.agentId,
+      agentName: sanitizeStringForWhiteLabel(ag?.name || 'Voice Agent'),
+      channel: rowChannel,
+      source: sanitizeStringForWhiteLabel(src),
       direction: call.direction,
-      leadName: call.leadName,
+      leadName: sanitizeStringForWhiteLabel(call.leadName),
       phoneDisplay: canUnmask ? decryptField(call.phoneE164Enc) : call.phoneMasked,
       phoneMasked: call.phoneMasked,
       status: call.status,
-      disposition: call.disposition,
-      providerDisposition: call.providerDisposition,
-      dispositionReason: call.dispositionReason,
+      disposition: sanitizeStringForWhiteLabel(call.disposition),
+      providerDisposition: call.providerDisposition ? sanitizeStringForWhiteLabel(call.providerDisposition) : null,
+      dispositionReason: call.dispositionReason ? sanitizeStringForWhiteLabel(call.dispositionReason) : '',
+      escalated,
       summary,
       manualOverride: call.manualOverride,
       durationSec: call.durationSec,
       billableSec: call.billableSec,
-      extractedVarsJson: call.extractedVarsJson,
+      isTestCall: call.isTestCall,
+      extractedVarsJson: vars,
+      extractedDataJson: call.extractedDataJson,
       transcript: canTranscript ? decodedTranscript : null,
       hasRecordingAccess: canRecording,
       recordingAvailable: Boolean(call.recordingAudioBase64 || call.recordingStorageKey || call.status === 'completed'),
@@ -3215,6 +4888,16 @@ apiRouter.get('/calls/:id', requireAuth, requireTenantPermission('view_reports')
       startedAt: call.startedAt,
       tenantChargeInr: req.auth!.tenant.showUsageToTenant ? call.tenantChargeInr : null,
       gstInr: req.auth!.tenant.showUsageToTenant ? call.gstInr : null,
+      history: historyRows.map((h) => ({
+        id: h.id,
+        direction: h.direction,
+        status: h.status,
+        disposition: sanitizeStringForWhiteLabel(h.disposition),
+        durationSec: h.durationSec,
+        leadName: sanitizeStringForWhiteLabel(h.leadName),
+        startedAt: h.startedAt,
+        isTestCall: h.isTestCall,
+      })),
     },
   });
 });
@@ -3519,6 +5202,55 @@ apiRouter.patch('/calls/:id/disposition', requireAuth, requireTenantPermission('
     disposition: updated.disposition,
     manualOverride: updated.manualOverride,
     dispositionReason: updated.dispositionReason,
+  });
+});
+
+apiRouter.patch('/calls/:id', requireAuth, requireTenantPermission('edit_leads'), async (req: AuthedRequest, res) => {
+  const callId = Number(req.params.id);
+  if (!Number.isInteger(callId) || callId <= 0) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  }
+
+  const schema = z.object({
+    leadName: z.string().min(1).max(120).optional(),
+    dispositionReason: z.string().max(500).optional(),
+    extractedVars: z.record(z.string(), z.unknown()).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+
+  const tenantId = req.auth!.effectiveTenantId;
+  const [before] = await db
+    .select()
+    .from(callLogs)
+    .where(and(eq(callLogs.id, callId), eq(callLogs.tenantId, tenantId)))
+    .limit(1);
+  if (!before) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const [updated] = await db
+    .update(callLogs)
+    .set({
+      ...(parsed.data.leadName !== undefined ? { leadName: parsed.data.leadName.trim() } : {}),
+      ...(parsed.data.dispositionReason !== undefined ? { dispositionReason: parsed.data.dispositionReason.trim() } : {}),
+      ...(parsed.data.extractedVars !== undefined ? { extractedVarsJson: parsed.data.extractedVars } : {}),
+    })
+    .where(and(eq(callLogs.id, callId), eq(callLogs.tenantId, tenantId)))
+    .returning();
+
+  await auditFromRequest(req, {
+    tenantId,
+    action: 'CALL_RECORD_UPDATED',
+    resourceType: 'call_log',
+    resourceId: updated.id,
+    before: { leadName: before.leadName, dispositionReason: before.dispositionReason },
+    after: { leadName: updated.leadName, dispositionReason: updated.dispositionReason },
+  });
+
+  res.json({
+    id: updated.id,
+    leadName: updated.leadName,
+    dispositionReason: updated.dispositionReason,
+    extractedVarsJson: updated.extractedVarsJson,
   });
 });
 
@@ -4174,6 +5906,7 @@ apiRouter.post('/team/invite', requireAuth, requireTenantPermission('manage_user
 
 apiRouter.patch('/team/:id/permissions', requireAuth, requireTenantPermission('manage_users'), async (req: AuthedRequest, res) => {
   const schema = z.object({
+    name: z.string().min(2).max(120).optional(),
     systemRole: z.enum(['TENANT_ADMIN', 'TENANT_USER']).optional(),
     presetRole: z.enum(['CAMPAIGN_MANAGER', 'ANALYST', 'VIEWER']).optional(),
     permissionsJson: z.record(z.string(), z.boolean()).optional(),
@@ -4202,6 +5935,23 @@ apiRouter.patch('/team/:id/permissions', requireAuth, requireTenantPermission('m
     return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', 'You cannot deactivate your own account.'));
   }
 
+  // Prevent disabling or demoting the last active Tenant Admin
+  const removingAdminPower =
+    beforeUser.systemRole === 'TENANT_ADMIN' &&
+    beforeUser.status === 'active' &&
+    (parsed.data.status === 'disabled' || parsed.data.systemRole === 'TENANT_USER');
+  if (removingAdminPower) {
+    const activeAdmins = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.tenantId, tenantId), eq(users.systemRole, 'TENANT_ADMIN'), eq(users.status, 'active')));
+    if (activeAdmins.length <= 1) {
+      return res
+        .status(400)
+        .json(toWhiteLabelError('FC_VALIDATION_ERROR', 'At least one active Tenant Admin must remain in the workspace.'));
+    }
+  }
+
   const safePerms =
     parsed.data.permissionsJson !== undefined
       ? pickAllowedBooleanKeys(parsed.data.permissionsJson, TENANT_PERMISSIONS)
@@ -4210,6 +5960,7 @@ apiRouter.patch('/team/:id/permissions', requireAuth, requireTenantPermission('m
   const [updated] = await db
     .update(users)
     .set({
+      ...(parsed.data.name !== undefined ? { name: parsed.data.name.trim() } : {}),
       ...(parsed.data.systemRole ? { systemRole: parsed.data.systemRole } : {}),
       ...(parsed.data.presetRole ? { presetRole: parsed.data.presetRole } : {}),
       ...(safePerms ? { permissionsJson: safePerms } : {}),
@@ -4237,12 +5988,14 @@ apiRouter.patch('/team/:id/permissions', requireAuth, requireTenantPermission('m
     resourceType: 'user',
     resourceId: updated.id,
     before: {
+      name: beforeUser.name,
       systemRole: beforeUser.systemRole,
       presetRole: beforeUser.presetRole,
       permissionsJson: beforeUser.permissionsJson,
       status: beforeUser.status,
     },
     after: {
+      name: updated.name,
       systemRole: updated.systemRole,
       presetRole: updated.presetRole,
       permissionsJson: updated.permissionsJson,
@@ -4251,6 +6004,110 @@ apiRouter.patch('/team/:id/permissions', requireAuth, requireTenantPermission('m
   });
 
   res.json({ user: updated });
+});
+
+apiRouter.delete('/team/:id', requireAuth, requireTenantPermission('manage_users'), async (req: AuthedRequest, res) => {
+  const targetId = Number(req.params.id);
+  if (!Number.isInteger(targetId) || targetId <= 0) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  }
+
+  const tenantId = req.auth!.effectiveTenantId;
+  const [targetUser] = await db
+    .select()
+    .from(users)
+    .where(and(eq(users.id, targetId), eq(users.tenantId, tenantId)))
+    .limit(1);
+  if (!targetUser) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  if (targetUser.systemRole === 'SUPER_ADMIN' || targetUser.systemRole === 'PLATFORM_ADMIN') {
+    return res.status(403).json(toWhiteLabelError('FC_FORBIDDEN'));
+  }
+  if (targetUser.id === req.auth!.user.id) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', 'You cannot remove your own account.'));
+  }
+
+  if (targetUser.systemRole === 'TENANT_ADMIN' && targetUser.status === 'active') {
+    const activeAdmins = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(and(eq(users.tenantId, tenantId), eq(users.systemRole, 'TENANT_ADMIN'), eq(users.status, 'active')));
+    if (activeAdmins.length <= 1) {
+      return res
+        .status(400)
+        .json(toWhiteLabelError('FC_VALIDATION_ERROR', 'Cannot remove the last active Tenant Admin.'));
+    }
+  }
+
+  const mode = String(req.query.mode || (req.body as Record<string, unknown> | undefined)?.mode || '').toLowerCase();
+  if (mode === 'archive') {
+    const [disabled] = await db
+      .update(users)
+      .set({ status: 'disabled', updatedAt: new Date() })
+      .where(and(eq(users.id, targetId), eq(users.tenantId, tenantId)))
+      .returning();
+    await db.delete(sessions).where(eq(sessions.userId, targetId));
+    await auditFromRequest(req, {
+      tenantId,
+      action: 'TEAM_USER_DISABLED',
+      resourceType: 'user',
+      resourceId: targetId,
+      before: { status: targetUser.status },
+      after: { status: 'disabled' },
+    });
+    return res.json({ archived: true, user: disabled });
+  }
+
+  const [auditRefs, campRefs, listRefs, reportRefs, exportRefs] = await Promise.all([
+    db.select({ id: auditLogs.id }).from(auditLogs).where(eq(auditLogs.actorUserId, targetId)).limit(50),
+    db.select({ id: campaigns.id }).from(campaigns).where(eq(campaigns.createdByUserId, targetId)).limit(50),
+    db.select({ id: leadLists.id }).from(leadLists).where(eq(leadLists.createdByUserId, targetId)).limit(50),
+    db.select({ id: savedReports.id }).from(savedReports).where(eq(savedReports.createdByUserId, targetId)).limit(50),
+    db.select({ id: exportJobs.id }).from(exportJobs).where(eq(exportJobs.createdByUserId, targetId)).limit(50),
+  ]);
+
+  const hasAuditHistory = auditRefs.length > 0;
+  const totalDeps = auditRefs.length + campRefs.length + listRefs.length + reportRefs.length + exportRefs.length;
+  const force = req.query.force === 'true' || (req.body as Record<string, unknown> | undefined)?.force === true;
+
+  if (totalDeps > 0 && (!force || hasAuditHistory)) {
+    return res.status(409).json({
+      error: hasAuditHistory
+        ? 'This user appears in compliance audit logs. Deactivate (archive) the user instead to preserve CERT-In audit integrity.'
+        : `This user created ${campRefs.length} campaign(s), ${listRefs.length} lead list(s), and ${reportRefs.length} saved report(s). Deactivate or detach references before removing.`,
+      code: 'FC_HAS_DEPENDENCIES',
+      canArchive: true,
+      allowForceDelete: !hasAuditHistory,
+      dependencyCount: totalDeps,
+      dependencySummary: {
+        auditLogs: auditRefs.length,
+        campaigns: campRefs.length,
+        lists: listRefs.length,
+        reports: reportRefs.length,
+      },
+    });
+  }
+
+  if (force && !hasAuditHistory) {
+    await db.update(campaigns).set({ createdByUserId: null }).where(eq(campaigns.createdByUserId, targetId));
+    await db.update(leadLists).set({ createdByUserId: null }).where(eq(leadLists.createdByUserId, targetId));
+    await db.update(savedReports).set({ createdByUserId: null }).where(eq(savedReports.createdByUserId, targetId));
+    await db.update(exportJobs).set({ createdByUserId: null }).where(eq(exportJobs.createdByUserId, targetId));
+  }
+
+  await db.delete(userPermissions).where(eq(userPermissions.userId, targetId));
+  await db.delete(sessions).where(eq(sessions.userId, targetId));
+  await db.delete(users).where(and(eq(users.id, targetId), eq(users.tenantId, tenantId)));
+
+  await auditFromRequest(req, {
+    tenantId,
+    action: 'TEAM_USER_REMOVED',
+    resourceType: 'user',
+    resourceId: targetId,
+    before: { email: targetUser.email, name: targetUser.name, systemRole: targetUser.systemRole },
+  });
+
+  res.json({ deleted: true, id: targetId });
 });
 
 apiRouter.get('/audit-logs', requireAuth, requireTenantPermission('manage_users'), async (req: AuthedRequest, res) => {
@@ -4820,30 +6677,34 @@ function summarizeEncryptedCredentials(credentialsEnc: string) {
 
 // Partners & Modular Native Voicebot Engine Config (STRICTLY RESTRICTED)
 apiRouter.get('/admin/partners', requireAuth, requireAdminAccess('manage_partners'), async (_req, res) => {
-  const [providers, mappings, allTenants, syncLogsRaw, recentCalls] = await Promise.all([
-    db.select().from(voiceProviders).orderBy(voiceProviders.id),
-    db.select().from(tenantProviderConfigs),
-    db.select({ id: tenants.id, name: tenants.name, brandTitle: tenants.brandTitle }).from(tenants),
-    db.select().from(providerSyncLogs).orderBy(desc(providerSyncLogs.createdAt)).limit(40),
-    db
-      .select({
-        id: callLogs.id,
-        tenantId: callLogs.tenantId,
-        providerId: callLogs.providerId,
-        direction: callLogs.direction,
-        durationSec: callLogs.durationSec,
-        tenantChargeInr: callLogs.tenantChargeInr,
-        internalCostInr: callLogs.internalCostInr,
-        marginInr: callLogs.marginInr,
-        costMetadataJson: callLogs.costMetadataJson,
-        startedAt: callLogs.startedAt,
-      })
-      .from(callLogs)
-      .where(eq(callLogs.isTestCall, false))
-      .orderBy(desc(callLogs.startedAt))
-      .limit(200),
-  ]);
+  const [providers, mappings, allTenants, syncLogsRaw, recentCalls, agentProviderRows, callProviderRows] =
+    await Promise.all([
+      db.select().from(voiceProviders).orderBy(voiceProviders.id),
+      db.select().from(tenantProviderConfigs),
+      db.select({ id: tenants.id, name: tenants.name, brandTitle: tenants.brandTitle }).from(tenants),
+      db.select().from(providerSyncLogs).orderBy(desc(providerSyncLogs.createdAt)).limit(40),
+      db
+        .select({
+          id: callLogs.id,
+          tenantId: callLogs.tenantId,
+          providerId: callLogs.providerId,
+          direction: callLogs.direction,
+          durationSec: callLogs.durationSec,
+          tenantChargeInr: callLogs.tenantChargeInr,
+          internalCostInr: callLogs.internalCostInr,
+          marginInr: callLogs.marginInr,
+          costMetadataJson: callLogs.costMetadataJson,
+          startedAt: callLogs.startedAt,
+        })
+        .from(callLogs)
+        .where(eq(callLogs.isTestCall, false))
+        .orderBy(desc(callLogs.startedAt))
+        .limit(200),
+      db.select({ providerId: agents.providerId }).from(agents),
+      db.select({ providerId: callLogs.providerId }).from(callLogs),
+    ]);
 
+  syncProviderMappingsFromDb(providers);
   for (const p of providers) {
     if (p.kind === 'external') {
       registerPartnerAdapter(p.code, p.displayName);
@@ -4854,6 +6715,21 @@ apiRouter.get('/admin/partners', requireAuth, requireAdminAccess('manage_partner
   const tenantMap = new Map(allTenants.map((t) => [t.id, t.name]));
   const providerMap = new Map(providers.map((p) => [p.id, p]));
   const nativeProvider = providers.find((p) => p.code === 'native_voicebot');
+
+  const bindingCountByProvider = new Map<number, number>();
+  for (const m of mappings) {
+    bindingCountByProvider.set(m.providerId, (bindingCountByProvider.get(m.providerId) || 0) + 1);
+  }
+  const agentCountByProvider = new Map<number, number>();
+  for (const a of agentProviderRows) {
+    agentCountByProvider.set(a.providerId, (agentCountByProvider.get(a.providerId) || 0) + 1);
+  }
+  const callCountByProvider = new Map<number, number>();
+  for (const c of callProviderRows) {
+    if (c.providerId) {
+      callCountByProvider.set(c.providerId, (callCountByProvider.get(c.providerId) || 0) + 1);
+    }
+  }
 
   const nativeCalls = recentCalls.filter(
     (c) =>
@@ -4881,7 +6757,14 @@ apiRouter.get('/admin/partners', requireAuth, requireAdminAccess('manage_partner
   }
 
   res.json({
-    providers,
+    providers: providers.map((p) => ({
+      ...p,
+      usage: {
+        bindings: bindingCountByProvider.get(p.id) || 0,
+        agents: agentCountByProvider.get(p.id) || 0,
+        calls: callCountByProvider.get(p.id) || 0,
+      },
+    })),
     registeredAdapters: listRegisteredAdapters(),
     mappingSpecs: getProviderMappingSpecs(),
     mediaStorageStatus: getMediaStorageStatus(),
@@ -4956,6 +6839,14 @@ apiRouter.get('/admin/partners', requireAuth, requireAdminAccess('manage_partner
 });
 
 apiRouter.post('/admin/partners', requireAuth, requireAdminAccess('manage_partners'), async (req: AuthedRequest, res) => {
+  const mappingSchema = z
+    .object({
+      statuses: z.record(z.string(), z.string()).optional(),
+      outcomes: z.record(z.string(), z.string()).optional(),
+      extractedFields: z.record(z.string(), z.string()).optional(),
+    })
+    .optional();
+
   const schema = z.object({
     code: z
       .string()
@@ -4963,8 +6854,9 @@ apiRouter.post('/admin/partners', requireAuth, requireAdminAccess('manage_partne
       .max(40)
       .regex(/^[a-z0-9_]+$/i),
     displayName: z.string().min(2).max(120),
-    status: z.enum(['active', 'sandbox', 'stub']).default('stub'),
+    status: z.enum(['active', 'sandbox', 'stub', 'archived']).default('stub'),
     capabilitiesJson: z.record(z.string(), z.unknown()).default({ stub: true, pollingFallback: true }),
+    mappingConfig: mappingSchema,
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
@@ -4972,8 +6864,31 @@ apiRouter.post('/admin/partners', requireAuth, requireAdminAccess('manage_partne
   const code = parsed.data.code.toLowerCase();
   const [existing] = await db.select().from(voiceProviders).where(eq(voiceProviders.code, code)).limit(1);
   if (existing) {
-    return res.status(409).json(toWhiteLabelError('FC_VALIDATION_ERROR', 'A voice provider with that code already exists.'));
+    return res.status(409).json(toWhiteLabelError('FC_VALIDATION_ERROR', 'A voice partner with that code already exists.'));
   }
+
+  const nextCapabilities = { ...parsed.data.capabilitiesJson };
+  if (typeof nextCapabilities.defaultBaseUrl === 'string' && nextCapabilities.defaultBaseUrl.trim()) {
+    try {
+      nextCapabilities.defaultBaseUrl = validatePartnerBaseUrl(nextCapabilities.defaultBaseUrl);
+    } catch (err) {
+      return res
+        .status(400)
+        .json(
+          toWhiteLabelError(
+            'FC_VALIDATION_ERROR',
+            err instanceof Error ? err.message : 'Invalid partner base URL'
+          )
+        );
+    }
+  }
+
+  const normalizedSpec = upsertCustomProviderMapping({
+    providerCode: code,
+    providerLabel: parsed.data.displayName.trim(),
+    mappingConfig: parsed.data.mappingConfig || {},
+  });
+  const persistedMapping = (parsed.data.mappingConfig || {}) as Record<string, unknown>;
 
   const [created] = await db
     .insert(voiceProviders)
@@ -4982,7 +6897,8 @@ apiRouter.post('/admin/partners', requireAuth, requireAdminAccess('manage_partne
       displayName: parsed.data.displayName.trim(),
       kind: 'external',
       status: parsed.data.status,
-      capabilitiesJson: parsed.data.capabilitiesJson,
+      capabilitiesJson: nextCapabilities,
+      mappingConfigJson: persistedMapping,
     })
     .returning();
 
@@ -4993,7 +6909,8 @@ apiRouter.post('/admin/partners', requireAuth, requireAdminAccess('manage_partne
       displayName: parsed.data.displayName.trim(),
       kind: 'external',
       status: parsed.data.status,
-      capabilitiesJson: parsed.data.capabilitiesJson,
+      capabilitiesJson: nextCapabilities,
+      mappingConfigJson: persistedMapping,
     })
     .onConflictDoNothing({ target: partners.code });
 
@@ -5008,15 +6925,28 @@ apiRouter.post('/admin/partners', requireAuth, requireAdminAccess('manage_partne
     after: { code: created.code, displayName: created.displayName, status: created.status },
   });
 
-  res.status(201).json({ provider: created, registeredAdapters: listRegisteredAdapters() });
+  res.status(201).json({
+    provider: created,
+    mappingSpec: normalizedSpec,
+    registeredAdapters: listRegisteredAdapters(),
+  });
 });
 
 apiRouter.patch('/admin/partners/:code', requireAuth, requireAdminAccess('manage_partners'), async (req: AuthedRequest, res) => {
   const code = req.params.code.toLowerCase();
+  const mappingSchema = z
+    .object({
+      statuses: z.record(z.string(), z.string()).optional(),
+      outcomes: z.record(z.string(), z.string()).optional(),
+      extractedFields: z.record(z.string(), z.string()).optional(),
+    })
+    .optional();
+
   const schema = z.object({
     displayName: z.string().min(2).max(120).optional(),
-    status: z.enum(['active', 'sandbox', 'stub']).optional(),
+    status: z.enum(['active', 'sandbox', 'stub', 'archived']).optional(),
     capabilitiesJson: z.record(z.string(), z.unknown()).optional(),
+    mappingConfig: mappingSchema,
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
@@ -5024,10 +6954,38 @@ apiRouter.patch('/admin/partners/:code', requireAuth, requireAdminAccess('manage
   const [before] = await db.select().from(voiceProviders).where(eq(voiceProviders.code, code)).limit(1);
   if (!before) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
 
+  if (code === 'native_voicebot' && parsed.data.status === 'archived') {
+    return res
+      .status(400)
+      .json(toWhiteLabelError('FC_VALIDATION_ERROR', 'Core native voice engine cannot be archived.'));
+  }
+
+  let nextCapabilities: Record<string, unknown> | undefined;
+  if (parsed.data.capabilitiesJson !== undefined) {
+    nextCapabilities = { ...parsed.data.capabilitiesJson };
+    if (typeof nextCapabilities.defaultBaseUrl === 'string' && nextCapabilities.defaultBaseUrl.trim()) {
+      try {
+        nextCapabilities.defaultBaseUrl = validatePartnerBaseUrl(nextCapabilities.defaultBaseUrl);
+      } catch (err) {
+        return res
+          .status(400)
+          .json(
+            toWhiteLabelError(
+              'FC_VALIDATION_ERROR',
+              err instanceof Error ? err.message : 'Invalid partner base URL'
+            )
+          );
+      }
+    }
+  }
+
   const updates: Partial<typeof voiceProviders.$inferInsert> = {};
   if (parsed.data.displayName !== undefined) updates.displayName = parsed.data.displayName.trim();
   if (parsed.data.status !== undefined) updates.status = parsed.data.status;
-  if (parsed.data.capabilitiesJson !== undefined) updates.capabilitiesJson = parsed.data.capabilitiesJson;
+  if (nextCapabilities !== undefined) updates.capabilitiesJson = nextCapabilities;
+  if (parsed.data.mappingConfig !== undefined) {
+    updates.mappingConfigJson = parsed.data.mappingConfig as Record<string, unknown>;
+  }
 
   const [updated] = await db
     .update(voiceProviders)
@@ -5040,10 +6998,23 @@ apiRouter.patch('/admin/partners/:code', requireAuth, requireAdminAccess('manage
     .set({
       ...(parsed.data.displayName !== undefined ? { displayName: parsed.data.displayName.trim() } : {}),
       ...(parsed.data.status !== undefined ? { status: parsed.data.status } : {}),
-      ...(parsed.data.capabilitiesJson !== undefined ? { capabilitiesJson: parsed.data.capabilitiesJson } : {}),
+      ...(nextCapabilities !== undefined ? { capabilitiesJson: nextCapabilities } : {}),
+      ...(parsed.data.mappingConfig !== undefined
+        ? { mappingConfigJson: parsed.data.mappingConfig as Record<string, unknown> }
+        : {}),
       updatedAt: new Date(),
     })
     .where(eq(partners.code, code));
+
+  if (updated.kind === 'external') {
+    registerPartnerAdapter(updated.code, updated.displayName);
+    registerForbiddenWhiteLabelTerms([updated.code, updated.displayName]);
+  }
+  const mappingSpec = upsertCustomProviderMapping({
+    providerCode: updated.code,
+    providerLabel: updated.displayName,
+    mappingConfig: (updated.mappingConfigJson || {}) as Record<string, unknown>,
+  });
 
   await auditFromRequest(req, {
     tenantId: null,
@@ -5054,7 +7025,99 @@ apiRouter.patch('/admin/partners/:code', requireAuth, requireAdminAccess('manage
     after: { status: updated.status, displayName: updated.displayName },
   });
 
-  res.json({ provider: updated });
+  res.json({ provider: updated, mappingSpec, registeredAdapters: listRegisteredAdapters() });
+});
+
+apiRouter.delete('/admin/partners/:code', requireAuth, requireAdminAccess('manage_partners'), async (req: AuthedRequest, res) => {
+  const code = req.params.code.toLowerCase();
+  if (code === 'native_voicebot') {
+    return res
+      .status(400)
+      .json(toWhiteLabelError('FC_VALIDATION_ERROR', 'Built-in native voice engine cannot be deleted or archived.'));
+  }
+
+  const [provider] = await db.select().from(voiceProviders).where(eq(voiceProviders.code, code)).limit(1);
+  if (!provider) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const mode = String(req.query.mode || (req.body as Record<string, unknown> | undefined)?.mode || '').toLowerCase();
+  const force = req.query.force === 'true' || (req.body as Record<string, unknown> | undefined)?.force === true;
+
+  const [bindingRows, agentRows, callRows] = await Promise.all([
+    db.select({ id: tenantProviderConfigs.id }).from(tenantProviderConfigs).where(eq(tenantProviderConfigs.providerId, provider.id)),
+    db.select({ id: agents.id }).from(agents).where(eq(agents.providerId, provider.id)),
+    db.select({ id: callLogs.id }).from(callLogs).where(eq(callLogs.providerId, provider.id)).limit(500),
+  ]);
+
+  if (mode === 'archive') {
+    const [archived] = await db
+      .update(voiceProviders)
+      .set({ status: 'archived' })
+      .where(eq(voiceProviders.id, provider.id))
+      .returning();
+    await db
+      .update(partners)
+      .set({ status: 'archived', updatedAt: new Date() })
+      .where(eq(partners.code, code));
+
+    await auditFromRequest(req, {
+      tenantId: null,
+      action: 'ADMIN_PARTNER_ARCHIVED',
+      resourceType: 'voice_provider',
+      resourceId: provider.id,
+      before: { status: provider.status },
+      after: { status: 'archived' },
+    });
+
+    return res.json({ archived: true, provider: archived });
+  }
+
+  const hasCallsOrAgents = agentRows.length > 0 || callRows.length > 0;
+  const totalDeps = bindingRows.length + agentRows.length + callRows.length;
+  if (totalDeps > 0 && (!force || hasCallsOrAgents)) {
+    const parts: string[] = [];
+    if (bindingRows.length) parts.push(`${bindingRows.length} tenant binding(s)`);
+    if (agentRows.length) parts.push(`${agentRows.length} voice agent(s)`);
+    if (callRows.length) parts.push(`${callRows.length}${callRows.length === 500 ? '+' : ''} historical call(s)`);
+    return res.status(409).json({
+      error: hasCallsOrAgents
+        ? `This partner is linked to ${parts.join(', ')}. Archive it instead so call history and billing remain intact.`
+        : `This partner still has ${parts.join(', ')}. Archive it or confirm permanent detachment before deleting.`,
+      code: 'FC_HAS_DEPENDENCIES',
+      canArchive: true,
+      allowForceDelete: !hasCallsOrAgents,
+      dependencyCount: totalDeps,
+      dependencySummary: {
+        bindings: bindingRows.length,
+        agents: agentRows.length,
+        calls: callRows.length,
+      },
+    });
+  }
+
+  if (bindingRows.length > 0 && force && !hasCallsOrAgents) {
+    await db.delete(tenantProviderConfigs).where(eq(tenantProviderConfigs.providerId, provider.id));
+    const [partnerRow] = await db.select().from(partners).where(eq(partners.code, code)).limit(1);
+    if (partnerRow) {
+      await db.delete(tenantPartnerAccounts).where(eq(tenantPartnerAccounts.partnerId, partnerRow.id));
+    }
+  }
+
+  await db.delete(providerSyncLogs).where(eq(providerSyncLogs.providerId, provider.id));
+  await db.delete(partners).where(eq(partners.code, code));
+  await db.delete(voiceProviders).where(eq(voiceProviders.id, provider.id));
+
+  unregisterPartnerAdapter(code);
+  removeCustomProviderMapping(code);
+
+  await auditFromRequest(req, {
+    tenantId: null,
+    action: 'ADMIN_PARTNER_DELETED',
+    resourceType: 'voice_provider',
+    resourceId: provider.id,
+    before: { code: provider.code, displayName: provider.displayName, status: provider.status },
+  });
+
+  res.json({ deleted: true, code });
 });
 
 apiRouter.post('/admin/partners/mapping', requireAuth, requireAdminAccess('manage_partners'), async (req: AuthedRequest, res) => {
@@ -5065,6 +7128,7 @@ apiRouter.post('/admin/partners/mapping', requireAuth, requireAdminAccess('manag
     credentials: z.record(z.string(), z.string()).default({}),
     replaceCredentials: z.boolean().default(false),
     rateLimitPerSec: z.number().int().min(1).max(200).default(20),
+    status: z.enum(['active', 'paused']).default('active'),
   });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
@@ -5128,6 +7192,7 @@ apiRouter.post('/admin/partners/mapping', requireAuth, requireAdminAccess('manag
         engineConfigJson: parsed.data.engineConfig,
         credentialsEnc: nextCredentialsEnc,
         rateLimitPerSec: parsed.data.rateLimitPerSec,
+        status: parsed.data.status,
       })
       .where(eq(tenantProviderConfigs.id, existing[0].id))
       .returning();
@@ -5139,6 +7204,7 @@ apiRouter.post('/admin/partners/mapping', requireAuth, requireAdminAccess('manag
           partnerId: partnerRow.id,
           credentialsEnc: nextCredentialsEnc,
           engineConfigJson: parsed.data.engineConfig,
+          status: parsed.data.status,
           updatedAt: new Date(),
         })
         .where(eq(tenantPartnerAccounts.tenantId, parsed.data.tenantId));
@@ -5158,6 +7224,7 @@ apiRouter.post('/admin/partners/mapping', requireAuth, requireAdminAccess('manag
       after: {
         providerCode: provider.code,
         rateLimitPerSec: updated.rateLimitPerSec,
+        status: updated.status,
         credentialsRotated: Object.keys(incomingClean),
       },
     });
@@ -5195,6 +7262,7 @@ apiRouter.post('/admin/partners/mapping', requireAuth, requireAdminAccess('manag
       credentialsEnc: encryptedCreds,
       engineConfigJson: parsed.data.engineConfig,
       rateLimitPerSec: parsed.data.rateLimitPerSec,
+      status: parsed.data.status,
     })
     .returning();
 
@@ -5207,6 +7275,7 @@ apiRouter.post('/admin/partners/mapping', requireAuth, requireAdminAccess('manag
         opaqueAccountToken: opaqueTok,
         credentialsEnc: encryptedCreds,
         engineConfigJson: parsed.data.engineConfig,
+        status: parsed.data.status,
       })
       .onConflictDoNothing();
   }
@@ -5219,6 +7288,7 @@ apiRouter.post('/admin/partners/mapping', requireAuth, requireAdminAccess('manag
     after: {
       providerCode: provider.code,
       rateLimitPerSec: created.rateLimitPerSec,
+      status: created.status,
       credentialKeys: Object.keys(cleanCreds),
     },
   });
@@ -5239,6 +7309,121 @@ apiRouter.post('/admin/partners/mapping', requireAuth, requireAdminAccess('manag
     },
   });
 });
+
+apiRouter.post(
+  '/admin/partners/mapping/:id/rotate-token',
+  requireAuth,
+  requireAdminAccess('manage_partners'),
+  async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+
+    const [existing] = await db.select().from(tenantProviderConfigs).where(eq(tenantProviderConfigs.id, id)).limit(1);
+    if (!existing) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+    const nextToken = `wh_${crypto.randomBytes(12).toString('hex')}`;
+    const [updated] = await db
+      .update(tenantProviderConfigs)
+      .set({ opaqueWebhookToken: nextToken })
+      .where(eq(tenantProviderConfigs.id, id))
+      .returning();
+
+    await db
+      .update(tenantPartnerAccounts)
+      .set({ opaqueAccountToken: nextToken, updatedAt: new Date() })
+      .where(eq(tenantPartnerAccounts.tenantId, existing.tenantId));
+
+    await auditFromRequest(req, {
+      tenantId: existing.tenantId,
+      action: 'ADMIN_PARTNER_TOKEN_ROTATED',
+      resourceType: 'tenant_provider_config',
+      resourceId: id,
+    });
+
+    res.json({
+      id: updated.id,
+      tenantId: updated.tenantId,
+      opaqueWebhookToken: updated.opaqueWebhookToken,
+    });
+  }
+);
+
+apiRouter.delete(
+  '/admin/partners/mapping/:id',
+  requireAuth,
+  requireAdminAccess('manage_partners'),
+  async (req: AuthedRequest, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+
+    const [existing] = await db.select().from(tenantProviderConfigs).where(eq(tenantProviderConfigs.id, id)).limit(1);
+    if (!existing) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+    const mode = String(req.query.mode || (req.body as Record<string, unknown> | undefined)?.mode || '').toLowerCase();
+    const force = req.query.force === 'true' || (req.body as Record<string, unknown> | undefined)?.force === true;
+
+    const [tenantAgents, tenantCalls] = await Promise.all([
+      db
+        .select({ id: agents.id })
+        .from(agents)
+        .where(and(eq(agents.tenantId, existing.tenantId), eq(agents.providerId, existing.providerId))),
+      db
+        .select({ id: callLogs.id })
+        .from(callLogs)
+        .where(and(eq(callLogs.tenantId, existing.tenantId), eq(callLogs.providerId, existing.providerId)))
+        .limit(500),
+    ]);
+
+    if (mode === 'archive') {
+      const [paused] = await db
+        .update(tenantProviderConfigs)
+        .set({ status: 'paused' })
+        .where(eq(tenantProviderConfigs.id, id))
+        .returning();
+      await db
+        .update(tenantPartnerAccounts)
+        .set({ status: 'paused', updatedAt: new Date() })
+        .where(eq(tenantPartnerAccounts.tenantId, existing.tenantId));
+
+      await auditFromRequest(req, {
+        tenantId: existing.tenantId,
+        action: 'ADMIN_PARTNER_MAPPING_PAUSED',
+        resourceType: 'tenant_provider_config',
+        resourceId: id,
+      });
+
+      return res.json({ archived: true, mapping: paused });
+    }
+
+    const depCount = tenantAgents.length + tenantCalls.length;
+    if (depCount > 0 && !force) {
+      return res.status(409).json({
+        error: `This tenant binding has ${tenantAgents.length} voice agent(s) and ${tenantCalls.length} recorded call(s). Pause the binding to keep routes disabled, or permanently remove it.`,
+        code: 'FC_HAS_DEPENDENCIES',
+        canArchive: true,
+        allowForceDelete: true,
+        dependencyCount: depCount,
+        dependencySummary: {
+          agents: tenantAgents.length,
+          calls: tenantCalls.length,
+        },
+      });
+    }
+
+    await db.delete(tenantPartnerAccounts).where(eq(tenantPartnerAccounts.tenantId, existing.tenantId));
+    await db.delete(tenantProviderConfigs).where(eq(tenantProviderConfigs.id, id));
+
+    await auditFromRequest(req, {
+      tenantId: existing.tenantId,
+      action: 'ADMIN_PARTNER_MAPPING_DELETED',
+      resourceType: 'tenant_provider_config',
+      resourceId: id,
+      before: { tenantId: existing.tenantId, providerId: existing.providerId },
+    });
+
+    res.json({ deleted: true, id });
+  }
+);
 
 apiRouter.post('/admin/partners/capability-check', requireAuth, requireAdminAccess('manage_partners'), async (req: AuthedRequest, res) => {
   const schema = z.object({ providerCode: z.string(), tenantId: z.number().int().positive().default(1) });
@@ -5482,15 +7667,23 @@ async function pushAgentPromptToEngine(agent: typeof agents.$inferSelect, prompt
     .limit(1);
 
   const adapter = getVoiceAdapter(provider?.code || 'native_voicebot');
-  const credentials = providerCfg?.credentialsEnc
-    ? JSON.parse(decryptField(providerCfg.credentialsEnc) || '{}')
-    : {};
+  let credentials: Record<string, unknown> = {};
+  if (providerCfg?.credentialsEnc) {
+    try {
+      const decrypted = decryptField(providerCfg.credentialsEnc);
+      if (decrypted && decrypted !== '[Encrypted Data]') {
+        credentials = JSON.parse(decrypted) as Record<string, unknown>;
+      }
+    } catch {
+      credentials = {};
+    }
+  }
 
   try {
     const synced = await adapter.updateAgent(
       {
         tenantId: agent.tenantId,
-        credentials,
+        credentials: credentials as Record<string, string>,
         engineConfig: {
           ...(providerCfg?.engineConfigJson || {}),
           ...(agent.engineProfileJson || {}),
@@ -5516,6 +7709,491 @@ async function pushAgentPromptToEngine(agent: typeof agents.$inferSelect, prompt
   }
 }
 
+const agentEngineProfileInputSchema = z.object({
+  sttDriver: z.enum(SUPPORTED_STT_DRIVERS as [typeof SUPPORTED_STT_DRIVERS[number], ...typeof SUPPORTED_STT_DRIVERS[number][]]).optional(),
+  llmDriver: z.enum(SUPPORTED_LLM_DRIVERS as [typeof SUPPORTED_LLM_DRIVERS[number], ...typeof SUPPORTED_LLM_DRIVERS[number][]]).optional(),
+  ttsDriver: z.enum(SUPPORTED_TTS_DRIVERS as [typeof SUPPORTED_TTS_DRIVERS[number], ...typeof SUPPORTED_TTS_DRIVERS[number][]]).optional(),
+  telephonyDriver: z.enum(['webrtc', 'sip_trunk']).optional(),
+  voiceName: z.string().min(1).max(120).optional(),
+  languageCode: z.string().min(2).max(20).optional(),
+});
+
+function sanitizeWhiteLabelVoiceLabel(rawLabel: string | undefined, voiceName: string): string {
+  const base = (rawLabel || '').trim() || `${voiceName} Voice`;
+  const cleaned = sanitizeStringForWhiteLabel(base).trim();
+  return cleaned || 'Studio Advisor Voice';
+}
+
+apiRouter.get('/admin/voice-catalog', requireAuth, requireAdminAccess('manage_tenants'), async (req: AuthedRequest, res) => {
+  const tenantId = req.auth!.effectiveTenantId;
+  const credentials = await resolveTenantEngineCredentials(tenantId);
+  res.json(buildAdminDriverCatalog(credentials));
+});
+
+apiRouter.get('/admin/voices', requireAuth, requireAdminAccess('manage_tenants'), async (req: AuthedRequest, res) => {
+  const ttsRaw = String(req.query.ttsDriver || 'gemini_38_tts');
+  const ttsDriver = SUPPORTED_TTS_DRIVERS.includes(ttsRaw as (typeof SUPPORTED_TTS_DRIVERS)[number])
+    ? (ttsRaw as (typeof SUPPORTED_TTS_DRIVERS)[number])
+    : null;
+
+  if (!ttsDriver) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', 'Unsupported TTS engine requested.'));
+  }
+
+  const refresh = req.query.refresh === 'true' || req.query.refresh === '1';
+  const tenantId = req.auth!.effectiveTenantId;
+  const credentials = await resolveTenantEngineCredentials(tenantId);
+  const result = await getVoicesForTtsDriver({ ttsDriver, credentials, refresh });
+  res.json({
+    ttsDriver,
+    voices: result.voices,
+    liveFetched: result.liveFetched,
+    configured: result.configured,
+    ...(result.note ? { note: result.note } : {}),
+  });
+});
+
+apiRouter.post('/admin/voices/preview', requireAuth, requireAdminAccess('manage_tenants'), async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    ttsDriver: z.enum(SUPPORTED_TTS_DRIVERS as [typeof SUPPORTED_TTS_DRIVERS[number], ...typeof SUPPORTED_TTS_DRIVERS[number][]]),
+    voiceName: z.string().min(1).max(120),
+    languageCode: z.string().min(2).max(20).default('en-IN'),
+    text: z.string().min(3).max(400).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+
+  const tenantId = req.auth!.effectiveTenantId;
+  const credentials = await resolveTenantEngineCredentials(tenantId);
+  const sampleText =
+    parsed.data.text?.trim() ||
+    'Hello, thank you for calling. I am ready to assist you with your request today.';
+
+  const speech = await synthesizeAgentSpeech({
+    ttsDriver: parsed.data.ttsDriver,
+    voiceName: parsed.data.voiceName,
+    languageCode: parsed.data.languageCode,
+    text: sampleText,
+    credentials,
+  });
+
+  res.json({
+    audioBase64: speech.audioBase64 || null,
+    audioMime: speech.audioMime || 'audio/wav',
+    sampleRate: speech.sampleRate,
+    ttsUsed: speech.ttsUsed,
+    voiceUsed: speech.voiceUsed,
+    ...(speech.fallbackReason ? { fallbackReason: speech.fallbackReason } : {}),
+  });
+});
+
+function formatAgentValidationError(err: z.ZodError): string {
+  const issue = err.issues[0];
+  if (!issue) return 'Please review the submitted agent fields and try again.';
+  const fieldKey = String(issue.path[0] || '');
+  const labels: Record<string, string> = {
+    name: 'Agent name',
+    voiceLabel: 'Voice label',
+    language: 'Language',
+    firstMessage: 'First greeting message',
+    promptText: 'System prompt',
+    status: 'Status',
+    changeNote: 'Change note',
+    engineProfile: 'Speech & model configuration',
+  };
+  const label = labels[fieldKey] || 'Agent configuration';
+  if (issue.code === 'too_small') {
+    const min = 'minimum' in issue ? Number(issue.minimum) : 1;
+    return `${label} must be at least ${min.toLocaleString()} characters.`;
+  }
+  if (issue.code === 'too_big') {
+    const max = 'maximum' in issue ? Number(issue.maximum) : 100000;
+    return `${label} must be at most ${max.toLocaleString()} characters.`;
+  }
+  return `${label} is invalid. Please review and try again.`;
+}
+
+apiRouter.post('/admin/agents', requireAuth, requireAdminAccess('manage_tenants'), async (req: AuthedRequest, res) => {
+  const schema = z.object({
+    name: z.string().trim().min(2).max(160),
+    callType: z.enum(['inbound', 'outbound', 'both']).default('both'),
+    specialization: z.string().trim().min(2).max(80).default('General'),
+    voiceLabel: z.string().trim().max(160).optional(),
+    language: z.string().trim().min(2).max(80).default('en-IN / hi-IN'),
+    firstMessage: z
+      .string()
+      .trim()
+      .min(2)
+      .max(2000)
+      .default('Hello! Thank you for reaching out. How can I help you today?'),
+    promptText: z
+      .string()
+      .trim()
+      .min(10)
+      .max(100000)
+      .default(
+        'You are a polite, knowledgeable voice advisor. Greet the caller warmly, verify their key requirement, answer concisely in 1 to 3 clear sentences, and confirm next steps.'
+      ),
+    status: z.enum(['active', 'paused', 'draft']).default('active'),
+    tenantId: z.number().int().positive().optional(),
+    engineProfile: agentEngineProfileInputSchema.optional(),
+    enableRag: z.boolean().default(false),
+    callDynamics: z.record(z.string(), z.unknown()).optional(),
+    postCallExtraction: z.array(z.record(z.string(), z.unknown())).optional(),
+    behaviorConfig: z.record(z.string(), z.unknown()).optional(),
+    dictionary: z.array(z.record(z.string(), z.unknown())).optional(),
+    actionsConfig: z.record(z.string(), z.unknown()).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res
+      .status(400)
+      .json(toWhiteLabelError('FC_VALIDATION_ERROR', formatAgentValidationError(parsed.error)));
+  }
+
+  const normalizedActions = normalizeActionsConfig(parsed.data.actionsConfig);
+  const urlCheck = validateActionsConfigUrls(normalizedActions);
+  if (!urlCheck.ok) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', urlCheck.error));
+  }
+
+  const targetTenantId = parsed.data.tenantId ?? req.auth!.effectiveTenantId;
+  const [tenantRow] = await db.select().from(tenants).where(eq(tenants.id, targetTenantId)).limit(1);
+  if (!tenantRow) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const [nativeProvider] = await db
+    .select()
+    .from(voiceProviders)
+    .where(eq(voiceProviders.code, 'native_voicebot'))
+    .limit(1);
+  const [fallbackProvider] = nativeProvider
+    ? [nativeProvider]
+    : await db.select().from(voiceProviders).orderBy(asc(voiceProviders.id)).limit(1);
+
+  if (!fallbackProvider) {
+    return res.status(500).json(toWhiteLabelError('FC_INTERNAL_ERROR', 'Voice runtime provider is not initialized.'));
+  }
+
+  const normalizedProfile = normalizeEngineProfile(
+    (parsed.data.engineProfile || {}) as Record<string, unknown>,
+    parsed.data.language
+  );
+  const cleanVoiceLabel = sanitizeWhiteLabelVoiceLabel(parsed.data.voiceLabel, normalizedProfile.voiceName);
+  const normalizedDynamics = normalizeCallDynamics(parsed.data.callDynamics);
+  const normalizedExtraction = normalizePostCallExtraction(parsed.data.postCallExtraction);
+  const normalizedBehavior = normalizeBehaviorConfig(parsed.data.behaviorConfig);
+  const normalizedDict = normalizeDictionary(parsed.data.dictionary);
+
+  const [createdAgent] = await db
+    .insert(agents)
+    .values({
+      tenantId: targetTenantId,
+      providerId: fallbackProvider.id,
+      externalAgentRef: `nv_agent_${crypto.randomBytes(6).toString('hex')}`,
+      name: parsed.data.name.trim(),
+      callType: parsed.data.callType,
+      specialization: parsed.data.specialization,
+      voiceLabel: cleanVoiceLabel,
+      language: parsed.data.language.trim(),
+      firstMessage: parsed.data.firstMessage.trim(),
+      activePromptText: parsed.data.promptText.trim(),
+      activeVersion: 1,
+      sourceOfTruth: 'platform',
+      engineProfileJson: normalizedProfile as unknown as Record<string, unknown>,
+      enableRag: parsed.data.enableRag,
+      callDynamicsJson: normalizedDynamics as unknown as Record<string, unknown>,
+      postCallExtractionJson: normalizedExtraction as unknown as Array<Record<string, unknown>>,
+      behaviorConfigJson: normalizedBehavior as unknown as Record<string, unknown>,
+      dictionaryJson: normalizedDict as unknown as Array<Record<string, unknown>>,
+      actionsConfigJson: normalizedActions as unknown as Record<string, unknown>,
+      syncStatus: 'synced',
+      lastSyncedAt: new Date(),
+      status: parsed.data.status,
+    })
+    .returning();
+
+  await db.insert(agentPromptVersions).values({
+    agentId: createdAgent.id,
+    tenantId: targetTenantId,
+    version: 1,
+    promptText: createdAgent.activePromptText,
+    firstMessage: createdAgent.firstMessage,
+    sourceOfTruth: 'platform',
+    changeNote: 'Initial agent creation & stack configuration',
+    syncStatus: 'synced',
+    syncError: '',
+    createdByUserId: req.auth!.user.id,
+    syncedAt: new Date(),
+  });
+
+  await recordAuditLog({
+    actorUserId: req.auth!.user.id,
+    tenantId: targetTenantId,
+    action: 'ADMIN_AGENT_CREATED',
+    resourceType: 'agent',
+    resourceId: createdAgent.id,
+    after: {
+      name: createdAgent.name,
+      callType: createdAgent.callType,
+      language: createdAgent.language,
+      status: createdAgent.status,
+      engineProfile: normalizedProfile,
+    },
+  });
+
+  res.status(201).json({
+    agent: {
+      ...serializeAgentStudioPayload(createdAgent, {
+        canViewPrompts: true,
+        knowledgeFiles: [],
+        usageType:
+          createdAgent.callType === 'inbound'
+            ? 'Inbound'
+            : createdAgent.callType === 'outbound'
+            ? 'Outbound'
+            : 'Omni-Voice',
+      }),
+      engineProfile: normalizedProfile,
+    },
+  });
+});
+
+apiRouter.patch('/admin/agents/:id', requireAuth, requireAdminAccess('manage_tenants'), async (req: AuthedRequest, res) => {
+  const agentId = Number(req.params.id);
+  if (!Number.isInteger(agentId) || agentId <= 0) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', 'Invalid agent ID.'));
+  }
+
+  const schema = z.object({
+    name: z.string().trim().min(2).max(160).optional(),
+    callType: z.enum(['inbound', 'outbound', 'both']).optional(),
+    specialization: z.string().trim().min(2).max(80).optional(),
+    voiceLabel: z.string().trim().max(160).optional(),
+    language: z.string().trim().min(2).max(80).optional(),
+    status: z.enum(['active', 'paused', 'draft']).optional(),
+    firstMessage: z.string().trim().min(2).max(2000).optional(),
+    promptText: z.string().trim().min(10).max(100000).optional(),
+    sourceOfTruth: z.enum(['platform', 'provider']).optional(),
+    changeNote: z.string().trim().min(2).max(200).optional(),
+    engineProfile: agentEngineProfileInputSchema.optional(),
+    enableRag: z.boolean().optional(),
+    callDynamics: z.record(z.string(), z.unknown()).optional(),
+    postCallExtraction: z.array(z.record(z.string(), z.unknown())).optional(),
+    behaviorConfig: z.record(z.string(), z.unknown()).optional(),
+    dictionary: z.array(z.record(z.string(), z.unknown())).optional(),
+    actionsConfig: z.record(z.string(), z.unknown()).optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res
+      .status(400)
+      .json(toWhiteLabelError('FC_VALIDATION_ERROR', formatAgentValidationError(parsed.error)));
+  }
+
+  const [agent] = await db.select().from(agents).where(eq(agents.id, agentId)).limit(1);
+  if (!agent) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const nextLanguage = parsed.data.language?.trim() || agent.language;
+  const mergedProfile = normalizeEngineProfile(
+    {
+      ...(agent.engineProfileJson || {}),
+      ...(parsed.data.engineProfile || {}),
+    },
+    nextLanguage
+  );
+
+  const nextName = parsed.data.name?.trim() || agent.name;
+  const nextCallType = parsed.data.callType || normalizeCallType(agent.callType);
+  const nextSpec = parsed.data.specialization?.trim() || agent.specialization || 'General';
+  const nextFirstMsg = parsed.data.firstMessage?.trim() || agent.firstMessage;
+  const nextPrompt = parsed.data.promptText?.trim() || agent.activePromptText;
+  const nextStatus = parsed.data.status || agent.status;
+  const nextSource = parsed.data.sourceOfTruth || (agent.sourceOfTruth as 'platform' | 'provider');
+  const nextVoiceLabel =
+    parsed.data.voiceLabel !== undefined
+      ? sanitizeWhiteLabelVoiceLabel(parsed.data.voiceLabel, mergedProfile.voiceName)
+      : parsed.data.engineProfile?.voiceName
+      ? sanitizeWhiteLabelVoiceLabel(undefined, mergedProfile.voiceName)
+      : agent.voiceLabel;
+
+  const nextEnableRag =
+    parsed.data.enableRag !== undefined ? parsed.data.enableRag : Boolean(agent.enableRag);
+  const nextDynamics =
+    parsed.data.callDynamics !== undefined
+      ? normalizeCallDynamics(parsed.data.callDynamics)
+      : normalizeCallDynamics(agent.callDynamicsJson);
+  const nextExtraction =
+    parsed.data.postCallExtraction !== undefined
+      ? normalizePostCallExtraction(parsed.data.postCallExtraction)
+      : normalizePostCallExtraction(agent.postCallExtractionJson);
+  const nextBehavior =
+    parsed.data.behaviorConfig !== undefined
+      ? normalizeBehaviorConfig(parsed.data.behaviorConfig)
+      : normalizeBehaviorConfig(agent.behaviorConfigJson);
+  const nextDict =
+    parsed.data.dictionary !== undefined
+      ? normalizeDictionary(parsed.data.dictionary)
+      : normalizeDictionary(agent.dictionaryJson);
+  const nextActions =
+    parsed.data.actionsConfig !== undefined
+      ? normalizeActionsConfig(parsed.data.actionsConfig)
+      : normalizeActionsConfig(agent.actionsConfigJson);
+
+  const urlCheck = validateActionsConfigUrls(nextActions);
+  if (!urlCheck.ok) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', urlCheck.error));
+  }
+
+  const promptOrStackChanged =
+    nextPrompt !== agent.activePromptText ||
+    nextFirstMsg !== agent.firstMessage ||
+    JSON.stringify(mergedProfile) !== JSON.stringify(agent.engineProfileJson || {});
+
+  const updatedForSync = {
+    ...agent,
+    name: nextName,
+    voiceLabel: nextVoiceLabel,
+    language: nextLanguage,
+    engineProfileJson: mergedProfile as unknown as Record<string, unknown>,
+  };
+
+  const syncResult = await pushAgentPromptToEngine(updatedForSync, nextPrompt, nextFirstMsg);
+  const nextSyncStatus: 'synced' | 'pending' | 'failed' = syncResult.ok ? 'synced' : 'failed';
+  const nextVersion = promptOrStackChanged ? agent.activeVersion + 1 : agent.activeVersion;
+
+  if (promptOrStackChanged) {
+    await db.insert(agentPromptVersions).values({
+      agentId: agent.id,
+      tenantId: agent.tenantId,
+      version: nextVersion,
+      promptText: nextPrompt,
+      firstMessage: nextFirstMsg,
+      sourceOfTruth: nextSource,
+      changeNote: parsed.data.changeNote?.trim() || 'Updated agent builder configuration & voice stack',
+      syncStatus: nextSyncStatus,
+      syncError: syncResult.error,
+      createdByUserId: req.auth!.user.id,
+      syncedAt: syncResult.syncedAt,
+    });
+  }
+
+  const [saved] = await db
+    .update(agents)
+    .set({
+      name: nextName,
+      callType: nextCallType,
+      specialization: nextSpec,
+      voiceLabel: nextVoiceLabel,
+      language: nextLanguage,
+      status: nextStatus,
+      firstMessage: nextFirstMsg,
+      activePromptText: nextPrompt,
+      activeVersion: nextVersion,
+      sourceOfTruth: nextSource,
+      engineProfileJson: mergedProfile as unknown as Record<string, unknown>,
+      enableRag: nextEnableRag,
+      callDynamicsJson: nextDynamics as unknown as Record<string, unknown>,
+      postCallExtractionJson: nextExtraction as unknown as Array<Record<string, unknown>>,
+      behaviorConfigJson: nextBehavior as unknown as Record<string, unknown>,
+      dictionaryJson: nextDict as unknown as Array<Record<string, unknown>>,
+      actionsConfigJson: nextActions as unknown as Record<string, unknown>,
+      syncStatus: nextSyncStatus,
+      ...(syncResult.syncedAt ? { lastSyncedAt: syncResult.syncedAt } : {}),
+      updatedAt: new Date(),
+    })
+    .where(eq(agents.id, agent.id))
+    .returning();
+
+  await recordAuditLog({
+    actorUserId: req.auth!.user.id,
+    tenantId: agent.tenantId,
+    action: 'ADMIN_AGENT_UPDATED',
+    resourceType: 'agent',
+    resourceId: agent.id,
+    before: {
+      name: agent.name,
+      language: agent.language,
+      status: agent.status,
+      activeVersion: agent.activeVersion,
+    },
+    after: {
+      name: saved.name,
+      callType: saved.callType,
+      language: saved.language,
+      status: saved.status,
+      activeVersion: saved.activeVersion,
+      engineProfile: mergedProfile,
+    },
+  });
+
+  res.json({
+    agent: serializeAgentStudioPayload(saved, { canViewPrompts: true }),
+    engineProfile: mergedProfile,
+    syncResult,
+  });
+});
+
+apiRouter.delete('/admin/agents/:id', requireAuth, requireAdminAccess('manage_tenants'), async (req: AuthedRequest, res) => {
+  const agentId = Number(req.params.id);
+  if (!Number.isInteger(agentId) || agentId <= 0) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  }
+
+  const [agent] = await db.select().from(agents).where(eq(agents.id, agentId)).limit(1);
+  if (!agent) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const tenantAgents = await db
+    .select({ id: agents.id })
+    .from(agents)
+    .where(eq(agents.tenantId, agent.tenantId));
+  if (tenantAgents.length <= 1) {
+    return res.status(409).json(
+      toWhiteLabelError(
+        'FC_VALIDATION_ERROR',
+        'At least one voice agent must remain active in this workspace.'
+      )
+    );
+  }
+
+  const [linkedCampaign] = await db
+    .select({ id: campaigns.id })
+    .from(campaigns)
+    .where(eq(campaigns.agentId, agent.id))
+    .limit(1);
+  const [linkedInbound] = await db
+    .select({ id: inboundRoutes.id })
+    .from(inboundRoutes)
+    .where(eq(inboundRoutes.agentId, agent.id))
+    .limit(1);
+  const [linkedCall] = await db
+    .select({ id: callLogs.id })
+    .from(callLogs)
+    .where(eq(callLogs.agentId, agent.id))
+    .limit(1);
+
+  if (linkedCampaign || linkedInbound || linkedCall) {
+    return res.status(409).json(
+      toWhiteLabelError(
+        'FC_VALIDATION_ERROR',
+        'This agent has existing campaigns, inbound routes, or call history. Pause the agent instead of deleting it.'
+      )
+    );
+  }
+
+  await db.delete(agents).where(eq(agents.id, agent.id));
+
+  await recordAuditLog({
+    actorUserId: req.auth!.user.id,
+    tenantId: agent.tenantId,
+    action: 'ADMIN_AGENT_DELETED',
+    resourceType: 'agent',
+    resourceId: agent.id,
+    before: { name: agent.name, language: agent.language },
+  });
+
+  res.json({ deleted: true, id: agent.id });
+});
+
 apiRouter.get('/admin/agents/:id/versions', requireAuth, requireAdminAccess('manage_tenants'), async (req, res) => {
   const agentId = Number(req.params.id);
   if (!Number.isInteger(agentId) || agentId <= 0) {
@@ -5524,11 +8202,18 @@ apiRouter.get('/admin/agents/:id/versions', requireAuth, requireAdminAccess('man
   const [agent] = await db.select().from(agents).where(eq(agents.id, agentId)).limit(1);
   if (!agent) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
 
-  const versions = await db
-    .select()
-    .from(agentPromptVersions)
-    .where(eq(agentPromptVersions.agentId, agentId))
-    .orderBy(desc(agentPromptVersions.version));
+  const [versions, files] = await Promise.all([
+    db
+      .select()
+      .from(agentPromptVersions)
+      .where(eq(agentPromptVersions.agentId, agentId))
+      .orderBy(desc(agentPromptVersions.version)),
+    db
+      .select()
+      .from(agentKnowledgeFiles)
+      .where(and(eq(agentKnowledgeFiles.agentId, agentId), eq(agentKnowledgeFiles.tenantId, agent.tenantId)))
+      .orderBy(desc(agentKnowledgeFiles.createdAt)),
+  ]);
 
   const compareA = Number(req.query.compareA);
   const compareB = Number(req.query.compareB);
@@ -5546,16 +8231,29 @@ apiRouter.get('/admin/agents/:id/versions', requireAuth, requireAdminAccess('man
     }
   }
 
+  const engineProfile = normalizeEngineProfile(
+    agent.engineProfileJson as Record<string, unknown> | null,
+    agent.language
+  );
+  const credentials = await resolveTenantEngineCredentials(agent.tenantId);
+  const stackEstimate = estimateVoiceStackPerformance({
+    sttDriver: engineProfile.sttDriver,
+    llmDriver: engineProfile.llmDriver,
+    ttsDriver: engineProfile.ttsDriver,
+    credentials,
+  });
+
   res.json({
     agentMeta: {
-      id: agent.id,
-      name: agent.name,
-      activeVersion: agent.activeVersion,
+      ...serializeAgentStudioPayload(agent, {
+        canViewPrompts: true,
+        knowledgeFiles: files.map(serializeKnowledgeFileRow),
+      }),
       sourceOfTruth: agent.sourceOfTruth,
       syncStatus: agent.syncStatus,
       lastSyncedAt: agent.lastSyncedAt,
-      activePromptText: agent.activePromptText,
-      firstMessage: agent.firstMessage,
+      engineProfile,
+      stackEstimate,
     },
     versions,
     diff,
@@ -5564,18 +8262,82 @@ apiRouter.get('/admin/agents/:id/versions', requireAuth, requireAdminAccess('man
 
 apiRouter.post('/admin/agents/:id/prompt', requireAuth, requireAdminAccess('manage_tenants'), async (req: AuthedRequest, res) => {
   const schema = z.object({
-    promptText: z.string().min(10),
-    firstMessage: z.string().min(4),
+    name: z.string().trim().min(2).max(160).optional(),
+    callType: z.enum(['inbound', 'outbound', 'both']).optional(),
+    specialization: z.string().trim().min(2).max(80).optional(),
+    voiceLabel: z.string().trim().max(160).optional(),
+    language: z.string().trim().min(2).max(80).optional(),
+    status: z.enum(['active', 'paused', 'draft']).optional(),
+    promptText: z.string().trim().min(10).max(100000),
+    firstMessage: z.string().trim().min(2).max(2000),
     sourceOfTruth: z.enum(['platform', 'provider']).default('platform'),
-    changeNote: z.string().min(2).max(200).default('Admin prompt update'),
+    changeNote: z.string().trim().min(2).max(200).default('Admin prompt update'),
     syncToProvider: z.boolean().default(true),
+    engineProfile: agentEngineProfileInputSchema.optional(),
+    enableRag: z.boolean().optional(),
+    callDynamics: z.record(z.string(), z.unknown()).optional(),
+    postCallExtraction: z.array(z.record(z.string(), z.unknown())).optional(),
+    behaviorConfig: z.record(z.string(), z.unknown()).optional(),
+    dictionary: z.array(z.record(z.string(), z.unknown())).optional(),
+    actionsConfig: z.record(z.string(), z.unknown()).optional(),
   });
   const parsed = schema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR'));
+  if (!parsed.success) {
+    return res
+      .status(400)
+      .json(toWhiteLabelError('FC_VALIDATION_ERROR', formatAgentValidationError(parsed.error)));
+  }
 
   const agentId = Number(req.params.id);
   const [agent] = await db.select().from(agents).where(eq(agents.id, agentId)).limit(1);
   if (!agent) return res.status(404).json(toWhiteLabelError('FC_NOT_FOUND'));
+
+  const nextLanguage = parsed.data.language?.trim() || agent.language;
+  const mergedProfile = normalizeEngineProfile(
+    {
+      ...(agent.engineProfileJson || {}),
+      ...(parsed.data.engineProfile || {}),
+    },
+    nextLanguage
+  );
+  const nextName = parsed.data.name?.trim() || agent.name;
+  const nextCallType = parsed.data.callType || normalizeCallType(agent.callType);
+  const nextSpec = parsed.data.specialization?.trim() || agent.specialization || 'General';
+  const nextStatus = parsed.data.status || agent.status;
+  const nextVoiceLabel =
+    parsed.data.voiceLabel !== undefined
+      ? sanitizeWhiteLabelVoiceLabel(parsed.data.voiceLabel, mergedProfile.voiceName)
+      : parsed.data.engineProfile?.voiceName
+      ? sanitizeWhiteLabelVoiceLabel(undefined, mergedProfile.voiceName)
+      : agent.voiceLabel;
+
+  const nextEnableRag =
+    parsed.data.enableRag !== undefined ? parsed.data.enableRag : Boolean(agent.enableRag);
+  const nextDynamics =
+    parsed.data.callDynamics !== undefined
+      ? normalizeCallDynamics(parsed.data.callDynamics)
+      : normalizeCallDynamics(agent.callDynamicsJson);
+  const nextExtraction =
+    parsed.data.postCallExtraction !== undefined
+      ? normalizePostCallExtraction(parsed.data.postCallExtraction)
+      : normalizePostCallExtraction(agent.postCallExtractionJson);
+  const nextBehavior =
+    parsed.data.behaviorConfig !== undefined
+      ? normalizeBehaviorConfig(parsed.data.behaviorConfig)
+      : normalizeBehaviorConfig(agent.behaviorConfigJson);
+  const nextDict =
+    parsed.data.dictionary !== undefined
+      ? normalizeDictionary(parsed.data.dictionary)
+      : normalizeDictionary(agent.dictionaryJson);
+  const nextActions =
+    parsed.data.actionsConfig !== undefined
+      ? normalizeActionsConfig(parsed.data.actionsConfig)
+      : normalizeActionsConfig(agent.actionsConfigJson);
+
+  const urlCheck = validateActionsConfigUrls(nextActions);
+  if (!urlCheck.ok) {
+    return res.status(400).json(toWhiteLabelError('FC_VALIDATION_ERROR', urlCheck.error));
+  }
 
   let syncResult: { ok: boolean; syncedAt: Date | null; error: string } = {
     ok: false,
@@ -5585,7 +8347,17 @@ apiRouter.post('/admin/agents/:id/prompt', requireAuth, requireAdminAccess('mana
   let nextSyncStatus: 'synced' | 'pending' | 'failed' = 'pending';
 
   if (parsed.data.syncToProvider) {
-    syncResult = await pushAgentPromptToEngine(agent, parsed.data.promptText, parsed.data.firstMessage);
+    syncResult = await pushAgentPromptToEngine(
+      {
+        ...agent,
+        name: nextName,
+        voiceLabel: nextVoiceLabel,
+        language: nextLanguage,
+        engineProfileJson: mergedProfile as unknown as Record<string, unknown>,
+      },
+      parsed.data.promptText,
+      parsed.data.firstMessage
+    );
     nextSyncStatus = syncResult.ok ? 'synced' : 'failed';
   }
 
@@ -5610,10 +8382,23 @@ apiRouter.post('/admin/agents/:id/prompt', requireAuth, requireAdminAccess('mana
   await db
     .update(agents)
     .set({
+      name: nextName,
+      callType: nextCallType,
+      specialization: nextSpec,
+      voiceLabel: nextVoiceLabel,
+      language: nextLanguage,
+      status: nextStatus,
       activePromptText: parsed.data.promptText,
       firstMessage: parsed.data.firstMessage,
       activeVersion: nextVersion,
       sourceOfTruth: parsed.data.sourceOfTruth,
+      engineProfileJson: mergedProfile as unknown as Record<string, unknown>,
+      enableRag: nextEnableRag,
+      callDynamicsJson: nextDynamics as unknown as Record<string, unknown>,
+      postCallExtractionJson: nextExtraction as unknown as Array<Record<string, unknown>>,
+      behaviorConfigJson: nextBehavior as unknown as Record<string, unknown>,
+      dictionaryJson: nextDict as unknown as Array<Record<string, unknown>>,
+      actionsConfigJson: nextActions as unknown as Record<string, unknown>,
       syncStatus: nextSyncStatus,
       ...(syncResult.syncedAt ? { lastSyncedAt: syncResult.syncedAt } : {}),
       updatedAt: new Date(),
@@ -5626,11 +8411,17 @@ apiRouter.post('/admin/agents/:id/prompt', requireAuth, requireAdminAccess('mana
     action: 'ADMIN_AGENT_PROMPT_UPDATED',
     resourceType: 'agent',
     resourceId: agent.id,
-    before: { version: agent.activeVersion, sourceOfTruth: agent.sourceOfTruth },
-    after: { version: nextVersion, sourceOfTruth: parsed.data.sourceOfTruth, syncStatus: nextSyncStatus },
+    before: { version: agent.activeVersion, sourceOfTruth: agent.sourceOfTruth, name: agent.name },
+    after: {
+      version: nextVersion,
+      sourceOfTruth: parsed.data.sourceOfTruth,
+      syncStatus: nextSyncStatus,
+      name: nextName,
+      engineProfile: mergedProfile,
+    },
   });
 
-  res.status(201).json({ version: ver, syncResult });
+  res.status(201).json({ version: ver, syncResult, engineProfile: mergedProfile });
 });
 
 apiRouter.post('/admin/agents/:id/sync', requireAuth, requireAdminAccess('manage_tenants'), async (req: AuthedRequest, res) => {

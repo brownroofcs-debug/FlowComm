@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -7,17 +7,22 @@ import {
   Edit3,
   ExternalLink,
   Globe,
+  KeyRound,
   Palette,
   Plus,
+  RefreshCw,
   Shield,
+  Sliders,
   Trash2,
   UserCheck,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
-import { isSafeMediaUrl, useAuth } from '../context/AuthContext.tsx';
+import { ApiError, isSafeMediaUrl, useAuth } from '../context/AuthContext.tsx';
 import { StatusLabel } from '../components/StatusBadge.tsx';
+import { EditDrawer } from '../components/EditDrawer.tsx';
+import { ConfirmActionModal, DependencyConflictState } from '../components/ConfirmActionModal.tsx';
 import { formatDateTimeIst, formatDurationHuman, formatInr, formatInrLakhSummary } from '../../shared/formatters.ts';
 import { PLATFORM_PERMISSIONS } from '../../shared/permissions.ts';
 
@@ -67,10 +72,15 @@ interface DriverOption {
 }
 
 interface MappingSpecItem {
-  code: string;
-  statusMap: Record<string, string>;
-  outcomeMap: Record<string, string>;
-  extractedFieldMap: Record<string, string>;
+  providerCode: string;
+  providerLabel?: string;
+  statuses: Record<string, string>;
+  outcomes: Record<string, string>;
+  extractedFields: Record<string, string>;
+  code?: string;
+  statusMap?: Record<string, string>;
+  outcomeMap?: Record<string, string>;
+  extractedFieldMap?: Record<string, string>;
 }
 
 interface PartnersData {
@@ -81,16 +91,26 @@ interface PartnersData {
     kind: string;
     status: string;
     capabilitiesJson: Record<string, unknown>;
+    mappingConfigJson?: {
+      statuses?: Record<string, string>;
+      outcomes?: Record<string, string>;
+      extractedFields?: Record<string, string>;
+    };
+    usage?: {
+      bindings: number;
+      agents: number;
+      calls: number;
+    };
   }>;
   registeredAdapters?: Array<{ code: string; displayName: string; kind: string }>;
-  mappingSpecs?: Record<string, MappingSpecItem>;
+  mappingSpecs?: MappingSpecItem[] | Record<string, MappingSpecItem>;
   mediaStorageStatus?: {
     driver: string;
     bucketConfigured: boolean;
     region: string;
-    localVaultRoot: string;
+    localVaultRoot?: string;
     encryption: string;
-    s3ServerSideEncryption: string;
+    s3ServerSideEncryption?: string;
   };
   driverCatalog: {
     stt: DriverOption[];
@@ -113,6 +133,7 @@ interface PartnersData {
       maskedHints: Record<string, string>;
     };
     rateLimitPerSec: number;
+    status?: string;
     lastHealthCheckAt?: string | null;
     lastHealthStatus: string | null;
   }>;
@@ -345,6 +366,8 @@ export const AdminConsoleView: React.FC = () => {
   const [overview, setOverview] = useState<AdminOverviewData | null>(null);
   const [tenants, setTenants] = useState<AdminTenant[]>([]);
   const [partners, setPartners] = useState<PartnersData | null>(null);
+  const [partnersLoading, setPartnersLoading] = useState(false);
+  const [partnersError, setPartnersError] = useState<string | null>(null);
   const [platformAdmins, setPlatformAdmins] = useState<PlatformAdminItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditItem[]>([]);
   const [auditTenantFilter, setAuditTenantFilter] = useState<string>('');
@@ -381,6 +404,55 @@ export const AdminConsoleView: React.FC = () => {
   });
   const [selectedMappingSpec, setSelectedMappingSpec] = useState('');
 
+  const [partnerDrawer, setPartnerDrawer] = useState<{
+    open: boolean;
+    mode: 'create' | 'edit';
+    tab: 'profile' | 'mappings';
+    kind: string;
+    code: string;
+    displayName: string;
+    status: 'active' | 'sandbox' | 'stub' | 'archived';
+    defaultBaseUrl: string;
+    defaultTimeoutMs: number;
+    apiVersion: string;
+    capFlags: Record<string, boolean>;
+    statusRows: Array<{ ext: string; internal: string }>;
+    outcomeRows: Array<{ ext: string; internal: string }>;
+    fieldRows: Array<{ ext: string; internal: string }>;
+  } | null>(null);
+  const [savingPartnerDrawer, setSavingPartnerDrawer] = useState(false);
+  const [partnerDrawerError, setPartnerDrawerError] = useState<string | null>(null);
+
+  const [bindingDrawer, setBindingDrawer] = useState<{
+    open: boolean;
+    id: number;
+    tenantId: number;
+    tenantName: string;
+    providerCode: string;
+    sttDriver: string;
+    llmDriver: string;
+    ttsDriver: string;
+    telephonyDriver: string;
+    rateLimitPerSec: number;
+    status: 'active' | 'paused';
+    baseUrl: string;
+    apiKey: string;
+    webhookSecret: string;
+    replaceCredentials: boolean;
+  } | null>(null);
+  const [savingBindingDrawer, setSavingBindingDrawer] = useState(false);
+  const [bindingDrawerError, setBindingDrawerError] = useState<string | null>(null);
+
+  const [confirmTarget, setConfirmTarget] = useState<{
+    kind: 'partner' | 'binding';
+    idOrCode: string;
+    title: string;
+    description: string;
+    conflict: DependencyConflictState | null;
+    busy: 'archive' | 'delete' | null;
+    error: string | null;
+  } | null>(null);
+
   const [adminInvite, setAdminInvite] = useState({
     email: '',
     name: '',
@@ -406,46 +478,96 @@ export const AdminConsoleView: React.FC = () => {
   };
 
   const load = async () => {
-    const [ovRes, tRes, pRes, dRes, qRes, paRes] = await Promise.all([
-      apiFetch<AdminOverviewData>('/api/admin/overview').catch(() => null),
-      canManageTenants
-        ? apiFetch<{ tenants: AdminTenant[] }>('/api/admin/tenants').catch(() => ({ tenants: [] }))
-        : Promise.resolve({ tenants: [] }),
-      canManagePartners
-        ? apiFetch<PartnersData>('/api/admin/partners').catch(() => null)
-        : Promise.resolve(null),
-      canManagePartners
-        ? apiFetch<{ events: DlqItem[] }>('/api/admin/dlq').catch(() => ({ events: [] }))
-        : Promise.resolve({ events: [] }),
-      canManagePartners
-        ? apiFetch<QueueMetricsData>('/api/admin/queues').catch(() => null)
-        : Promise.resolve(null),
-      isSuperAdmin
-        ? apiFetch<{ admins: PlatformAdminItem[] }>('/api/admin/platform-admins').catch(() => ({ admins: [] }))
-        : Promise.resolve({ admins: [] }),
-    ]);
-    setOverview(ovRes);
-    setTenants(tRes.tenants);
-    setPartners(pRes);
-    if (pRes?.mappingSpecs) {
-      const specKeys = Object.keys(pRes.mappingSpecs);
-      if (specKeys.length > 0) {
-        setSelectedMappingSpec((prev) => prev || specKeys[0]);
-      }
+    let pError: string | null = null;
+    if (canManagePartners) {
+      setPartnersLoading(true);
     }
-    if (pRes?.driverCatalog) {
+    try {
+      const [ovRes, tRes, pRes, dRes, qRes, paRes] = await Promise.all([
+        apiFetch<AdminOverviewData>('/api/admin/overview').catch(() => null),
+        canManageTenants
+          ? apiFetch<{ tenants: AdminTenant[] }>('/api/admin/tenants').catch(() => ({ tenants: [] }))
+          : Promise.resolve({ tenants: [] }),
+        canManagePartners
+          ? apiFetch<PartnersData>('/api/admin/partners').catch((err: Error) => {
+              pError = err?.message || 'Unable to load partners and native engine configuration.';
+              return null;
+            })
+          : Promise.resolve(null),
+        canManagePartners
+          ? apiFetch<{ events: DlqItem[] }>('/api/admin/dlq').catch(() => ({ events: [] }))
+          : Promise.resolve({ events: [] }),
+        canManagePartners
+          ? apiFetch<QueueMetricsData>('/api/admin/queues').catch(() => null)
+          : Promise.resolve(null),
+        isSuperAdmin
+          ? apiFetch<{ admins: PlatformAdminItem[] }>('/api/admin/platform-admins').catch(() => ({ admins: [] }))
+          : Promise.resolve({ admins: [] }),
+      ]);
+      setOverview(ovRes);
+      setTenants(tRes.tenants);
+      setPartners(pRes);
+      setPartnersError(pError);
+      if (pRes?.mappingSpecs) {
+        const specCodes = Array.isArray(pRes.mappingSpecs)
+          ? (pRes.mappingSpecs.map((s) => s?.providerCode || s?.code).filter(Boolean) as string[])
+          : Object.keys(pRes.mappingSpecs);
+        if (specCodes.length > 0) {
+          setSelectedMappingSpec((prev) => (prev && specCodes.includes(prev) ? prev : specCodes[0]));
+        }
+      }
       setMapForm((prev) => ({
         ...prev,
-        sttDriver: prev.sttDriver || pRes.driverCatalog.stt[0]?.code || '',
-        llmDriver: prev.llmDriver || pRes.driverCatalog.llm[0]?.code || '',
-        ttsDriver: prev.ttsDriver || pRes.driverCatalog.tts[0]?.code || '',
+        tenantId:
+          tRes.tenants.length > 0 && !tRes.tenants.some((t) => t.id === prev.tenantId)
+            ? tRes.tenants[0].id
+            : prev.tenantId,
+        sttDriver: prev.sttDriver || pRes?.driverCatalog?.stt?.[0]?.code || '',
+        llmDriver: prev.llmDriver || pRes?.driverCatalog?.llm?.[0]?.code || '',
+        ttsDriver: prev.ttsDriver || pRes?.driverCatalog?.tts?.[0]?.code || '',
       }));
+      setDlq(dRes.events);
+      setQueueMetrics(qRes);
+      setPlatformAdmins(paRes.admins);
+      await loadAuditLogs();
+    } finally {
+      setPartnersLoading(false);
     }
-    setDlq(dRes.events);
-    setQueueMetrics(qRes);
-    setPlatformAdmins(paRes.admins);
-    await loadAuditLogs();
   };
+
+  const mappingSpecsMap = useMemo(() => {
+    const raw = partners?.mappingSpecs;
+    const out: Record<
+      string,
+      {
+        providerCode: string;
+        providerLabel: string;
+        statuses: Record<string, string>;
+        outcomes: Record<string, string>;
+        extractedFields: Record<string, string>;
+      }
+    > = {};
+    if (!raw) return out;
+    const list = Array.isArray(raw)
+      ? raw
+      : Object.entries(raw).map(([key, val]) => ({
+          ...val,
+          providerCode: val?.providerCode || val?.code || key,
+        }));
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const code = item.providerCode || item.code;
+      if (!code) continue;
+      out[code] = {
+        providerCode: code,
+        providerLabel: item.providerLabel || code,
+        statuses: item.statuses || item.statusMap || {},
+        outcomes: item.outcomes || item.outcomeMap || {},
+        extractedFields: item.extractedFields || item.extractedFieldMap || {},
+      };
+    }
+    return out;
+  }, [partners?.mappingSpecs]);
 
   useEffect(() => {
     void load();
@@ -700,6 +822,300 @@ export const AdminConsoleView: React.FC = () => {
     });
     setNotice(`Provider ${code} mode set to ${status}.`);
     await load();
+  };
+
+  const openPartnerDrawerCreate = () => {
+    setPartnerDrawerError(null);
+    setPartnerDrawer({
+      open: true,
+      mode: 'create',
+      tab: 'profile',
+      kind: 'external',
+      code: '',
+      displayName: '',
+      status: 'stub',
+      defaultBaseUrl: '',
+      defaultTimeoutMs: 15000,
+      apiVersion: 'v1',
+      capFlags: {
+        outboundBatch: true,
+        inboundDid: true,
+        webhooks: true,
+        pollingFallback: true,
+        streaming: false,
+        webTestCalls: false,
+        stub: true,
+      },
+      statusRows: [{ ext: 'partner_answered', internal: 'completed' }],
+      outcomeRows: [{ ext: 'partner_interested', internal: 'Interested' }],
+      fieldRows: [{ ext: 'partner_slot', internal: 'preferred_slot' }],
+    });
+  };
+
+  const openPartnerDrawerEdit = (
+    p: PartnersData['providers'][number],
+    initialTab: 'profile' | 'mappings' = 'profile'
+  ) => {
+    const caps = (p.capabilitiesJson || {}) as Record<string, unknown>;
+    const customMaps = p.mappingConfigJson || {};
+    const resolvedSpec = mappingSpecsMap[p.code];
+
+    const statusObj =
+      customMaps.statuses && Object.keys(customMaps.statuses).length > 0
+        ? customMaps.statuses
+        : resolvedSpec?.statuses || {};
+    const outcomeObj =
+      customMaps.outcomes && Object.keys(customMaps.outcomes).length > 0
+        ? customMaps.outcomes
+        : resolvedSpec?.outcomes || {};
+    const fieldObj =
+      customMaps.extractedFields && Object.keys(customMaps.extractedFields).length > 0
+        ? customMaps.extractedFields
+        : resolvedSpec?.extractedFields || {};
+
+    setPartnerDrawerError(null);
+    setPartnerDrawer({
+      open: true,
+      mode: 'edit',
+      tab: initialTab,
+      kind: p.kind,
+      code: p.code,
+      displayName: p.displayName,
+      status: (p.status as 'active' | 'sandbox' | 'stub' | 'archived') || 'stub',
+      defaultBaseUrl: typeof caps.defaultBaseUrl === 'string' ? caps.defaultBaseUrl : '',
+      defaultTimeoutMs: Number(caps.defaultTimeoutMs) || 15000,
+      apiVersion: typeof caps.apiVersion === 'string' ? caps.apiVersion : 'v1',
+      capFlags: {
+        outboundBatch: Boolean(caps.outboundBatch),
+        inboundDid: Boolean(caps.inboundDid),
+        webhooks: Boolean(caps.webhooks),
+        pollingFallback: Boolean(caps.pollingFallback),
+        streaming: Boolean(caps.streaming),
+        webTestCalls: Boolean(caps.webTestCalls),
+        stub: Boolean(caps.stub),
+      },
+      statusRows: Object.entries(statusObj).map(([ext, internal]) => ({ ext, internal })),
+      outcomeRows: Object.entries(outcomeObj).map(([ext, internal]) => ({ ext, internal })),
+      fieldRows: Object.entries(fieldObj).map(([ext, internal]) => ({ ext, internal })),
+    });
+  };
+
+  const handleSavePartnerDrawer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!partnerDrawer) return;
+    setSavingPartnerDrawer(true);
+    setPartnerDrawerError(null);
+    try {
+      const capabilitiesJson: Record<string, unknown> = {
+        ...partnerDrawer.capFlags,
+        defaultTimeoutMs: Number(partnerDrawer.defaultTimeoutMs) || 15000,
+        apiVersion: partnerDrawer.apiVersion.trim() || 'v1',
+      };
+      if (partnerDrawer.defaultBaseUrl.trim()) {
+        capabilitiesJson.defaultBaseUrl = partnerDrawer.defaultBaseUrl.trim();
+      }
+
+      const toDict = (rows: Array<{ ext: string; internal: string }>) => {
+        const obj: Record<string, string> = {};
+        for (const r of rows) {
+          const k = r.ext.trim();
+          const v = r.internal.trim();
+          if (k && v) obj[k] = v;
+        }
+        return obj;
+      };
+
+      const mappingConfig = {
+        statuses: toDict(partnerDrawer.statusRows),
+        outcomes: toDict(partnerDrawer.outcomeRows),
+        extractedFields: toDict(partnerDrawer.fieldRows),
+      };
+
+      if (partnerDrawer.mode === 'create') {
+        const cleanCode = partnerDrawer.code.trim().toLowerCase();
+        await apiFetch('/api/admin/partners', {
+          method: 'POST',
+          body: JSON.stringify({
+            code: cleanCode,
+            displayName: partnerDrawer.displayName.trim(),
+            status: partnerDrawer.status,
+            capabilitiesJson,
+            mappingConfig,
+          }),
+        });
+        setSelectedMappingSpec(cleanCode);
+        setNotice(`Partner adapter "${partnerDrawer.displayName.trim()}" registered and normalization rules saved.`);
+      } else {
+        await apiFetch(`/api/admin/partners/${encodeURIComponent(partnerDrawer.code)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            displayName: partnerDrawer.displayName.trim(),
+            status: partnerDrawer.status,
+            capabilitiesJson,
+            mappingConfig,
+          }),
+        });
+        setSelectedMappingSpec(partnerDrawer.code);
+        setNotice(`Partner "${partnerDrawer.displayName.trim()}" configuration & mappings updated.`);
+      }
+      setPartnerDrawer(null);
+      await load();
+    } catch (err) {
+      setPartnerDrawerError(err instanceof Error ? err.message : 'Unable to save partner configuration.');
+    } finally {
+      setSavingPartnerDrawer(false);
+    }
+  };
+
+  const openBindingDrawerEdit = (m: PartnersData['mappings'][number]) => {
+    setBindingDrawerError(null);
+    setBindingDrawer({
+      open: true,
+      id: m.id,
+      tenantId: m.tenantId,
+      tenantName: m.tenantName,
+      providerCode: m.providerCode,
+      sttDriver: m.engineConfigJson?.sttDriver || partners?.driverCatalog?.stt?.[0]?.code || '',
+      llmDriver: m.engineConfigJson?.llmDriver || partners?.driverCatalog?.llm?.[0]?.code || '',
+      ttsDriver: m.engineConfigJson?.ttsDriver || partners?.driverCatalog?.tts?.[0]?.code || '',
+      telephonyDriver: m.engineConfigJson?.telephonyDriver || 'sip_trunk',
+      rateLimitPerSec: m.rateLimitPerSec || 20,
+      status: m.status === 'paused' ? 'paused' : 'active',
+      baseUrl: '',
+      apiKey: '',
+      webhookSecret: '',
+      replaceCredentials: false,
+    });
+  };
+
+  const handleSaveBindingDrawer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bindingDrawer) return;
+    setSavingBindingDrawer(true);
+    setBindingDrawerError(null);
+    try {
+      const credentials: Record<string, string> = {};
+      if (bindingDrawer.baseUrl.trim()) credentials.baseUrl = bindingDrawer.baseUrl.trim();
+      if (bindingDrawer.apiKey.trim()) credentials.apiKey = bindingDrawer.apiKey.trim();
+      if (bindingDrawer.webhookSecret.trim()) credentials.webhookSecret = bindingDrawer.webhookSecret.trim();
+
+      await apiFetch('/api/admin/partners/mapping', {
+        method: 'POST',
+        body: JSON.stringify({
+          tenantId: bindingDrawer.tenantId,
+          providerCode: bindingDrawer.providerCode,
+          rateLimitPerSec: Number(bindingDrawer.rateLimitPerSec) || 20,
+          status: bindingDrawer.status,
+          replaceCredentials: bindingDrawer.replaceCredentials,
+          engineConfig: {
+            sttDriver: bindingDrawer.sttDriver,
+            llmDriver: bindingDrawer.llmDriver,
+            ttsDriver: bindingDrawer.ttsDriver,
+            telephonyDriver: bindingDrawer.telephonyDriver,
+          },
+          credentials,
+        }),
+      });
+      setNotice(`Tenant binding for "${bindingDrawer.tenantName}" updated.`);
+      setBindingDrawer(null);
+      await load();
+    } catch (err) {
+      setBindingDrawerError(err instanceof Error ? err.message : 'Unable to save tenant binding.');
+    } finally {
+      setSavingBindingDrawer(false);
+    }
+  };
+
+  const handleRotateBindingToken = async (mappingId: number, tenantName: string) => {
+    const res = await apiFetch<{ opaqueWebhookToken: string }>(
+      `/api/admin/partners/mapping/${mappingId}/rotate-token`,
+      { method: 'POST' }
+    );
+    setNotice(`Webhook token rotated for ${tenantName}: /api/webhooks/v1/${res.opaqueWebhookToken}`);
+    await load();
+  };
+
+  const requestConfirmPartnerDelete = (p: PartnersData['providers'][number]) => {
+    const usage = p.usage;
+    const hasUsage = usage && (usage.bindings > 0 || usage.agents > 0 || usage.calls > 0);
+    setConfirmTarget({
+      kind: 'partner',
+      idOrCode: p.code,
+      title: `Remove or Archive "${p.displayName}"`,
+      description: hasUsage
+        ? `Currently linked to ${usage.bindings} tenant binding(s), ${usage.agents} voice agent(s), and ${usage.calls} recorded call(s). Archiving keeps historical analytics intact while hiding it from active selection.`
+        : `This partner adapter (${p.code}) can be archived for future reuse or permanently removed.`,
+      conflict: null,
+      busy: null,
+      error: null,
+    });
+  };
+
+  const requestConfirmBindingDelete = (m: PartnersData['mappings'][number]) => {
+    setConfirmTarget({
+      kind: 'binding',
+      idOrCode: String(m.id),
+      title: `Pause or Remove Binding for "${m.tenantName}"`,
+      description: `Decide whether to pause the "${m.providerName}" route or remove this tenant binding and webhook endpoint.`,
+      conflict: null,
+      busy: null,
+      error: null,
+    });
+  };
+
+  const executeConfirmAction = async (mode: 'archive' | 'delete') => {
+    if (!confirmTarget) return;
+    setConfirmTarget((prev) => (prev ? { ...prev, busy: mode, error: null } : null));
+    try {
+      const isForce = mode === 'delete' && confirmTarget.conflict !== null;
+      const qs = mode === 'archive' ? '?mode=archive' : isForce ? '?force=true' : '';
+      const url =
+        confirmTarget.kind === 'partner'
+          ? `/api/admin/partners/${encodeURIComponent(confirmTarget.idOrCode)}${qs}`
+          : `/api/admin/partners/mapping/${encodeURIComponent(confirmTarget.idOrCode)}${qs}`;
+
+      await apiFetch(url, { method: 'DELETE' });
+
+      setNotice(
+        confirmTarget.kind === 'partner'
+          ? mode === 'archive'
+            ? `Partner ${confirmTarget.idOrCode} archived.`
+            : `Partner ${confirmTarget.idOrCode} removed.`
+          : mode === 'archive'
+          ? 'Tenant binding paused.'
+          : 'Tenant binding removed.'
+      );
+      setConfirmTarget(null);
+      await load();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.code === 'FC_HAS_DEPENDENCIES') {
+        const body = err.data || {};
+        setConfirmTarget((prev) =>
+          prev
+            ? {
+                ...prev,
+                busy: null,
+                conflict: {
+                  message: err.message || 'Active dependencies found.',
+                  canArchive: Boolean(body.canArchive ?? true),
+                  allowForceDelete: Boolean(body.allowForceDelete),
+                  dependencyCount: typeof body.dependencyCount === 'number' ? body.dependencyCount : undefined,
+                },
+              }
+            : null
+        );
+        return;
+      }
+      setConfirmTarget((prev) =>
+        prev
+          ? {
+              ...prev,
+              busy: null,
+              error: err instanceof Error ? err.message : 'Unable to complete action.',
+            }
+          : null
+      );
+    }
   };
 
   const runCapabilityCheck = async (providerCode: string) => {
@@ -1638,6 +2054,26 @@ export const AdminConsoleView: React.FC = () => {
         </div>
       )}
 
+      {subTab === 'partners' && !partners && (
+        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-8 text-center space-y-3">
+          <div className="text-sm font-medium text-[var(--text-primary)]">
+            {partnersLoading
+              ? 'Loading Partners & Native Engine configuration...'
+              : partnersError || 'Partners & Native Engine data could not be loaded.'}
+          </div>
+          {!partnersLoading && (
+            <button
+              type="button"
+              onClick={() => void load()}
+              className="rounded-md px-3.5 py-1.5 text-xs font-medium text-white"
+              style={{ backgroundColor: 'var(--brand-primary)' }}
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+
       {subTab === 'partners' && partners && (
         <div className="space-y-6">
           {/* Media Storage & White-Label Isolation Summary Strip */}
@@ -1646,8 +2082,8 @@ export const AdminConsoleView: React.FC = () => {
               <div>
                 <span className="font-semibold text-[var(--text-primary)]">Encrypted Media Vault:</span>{' '}
                 <span className="font-mono text-[var(--text-secondary)]">
-                  {partners.mediaStorageStatus.driver} · {partners.mediaStorageStatus.encryption} ·{' '}
-                  {partners.mediaStorageStatus.s3ServerSideEncryption}
+                  {partners.mediaStorageStatus.driver} · {partners.mediaStorageStatus.encryption}
+                  {partners.mediaStorageStatus.region ? ` · ${partners.mediaStorageStatus.region}` : ''}
                 </span>
               </div>
               <span className="text-[11px] text-[var(--text-secondary)]">
@@ -1656,7 +2092,27 @@ export const AdminConsoleView: React.FC = () => {
             </div>
           )}
 
-          {/* Voice Provider Registry Cards */}
+          {/* Voice Provider Registry Header & Cards */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                Registered Voice Engines &amp; External Partner Adapters
+              </h2>
+              <p className="text-[11px] text-[var(--text-secondary)]">
+                Edit partner profiles, operational modes, endpoint capabilities, and status/outcome normalization rules anytime.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={openPartnerDrawerCreate}
+              className="inline-flex items-center gap-1.5 rounded-md px-3.5 py-2 text-xs font-medium text-white"
+              style={{ backgroundColor: 'var(--brand-primary)' }}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>Register Partner</span>
+            </button>
+          </div>
+
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
             {partners.providers.map((p) => (
               <div key={p.id} className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2.5">
@@ -1664,10 +2120,15 @@ export const AdminConsoleView: React.FC = () => {
                   <span className="text-xs font-semibold text-[var(--text-primary)] truncate">{p.displayName}</span>
                   <StatusLabel label={p.status} />
                 </div>
-                <div className="font-mono text-[11px] text-[var(--text-secondary)]">
-                  Code: {p.code} · {p.kind}
+                <div className="flex items-center justify-between gap-2 font-mono text-[11px] text-[var(--text-secondary)]">
+                  <span className="truncate">Code: {p.code} · {p.kind}</span>
+                  {p.usage && (
+                    <span className="tabular-nums shrink-0 text-[10px]">
+                      {p.usage.bindings}b · {p.usage.agents}a
+                    </span>
+                  )}
                 </div>
-                <div className="flex flex-wrap items-center gap-3 pt-1">
+                <div className="flex flex-wrap items-center gap-2.5 pt-1 border-t border-[var(--border-subtle)]">
                   <button
                     type="button"
                     onClick={() => void runCapabilityCheck(p.code)}
@@ -1675,7 +2136,7 @@ export const AdminConsoleView: React.FC = () => {
                     style={{ color: 'var(--brand-primary)' }}
                   >
                     <Activity className="h-3 w-3" />
-                    <span>Health Check</span>
+                    <span>Health</span>
                   </button>
                   <button
                     type="button"
@@ -1683,8 +2144,27 @@ export const AdminConsoleView: React.FC = () => {
                     className="text-[11px] font-medium hover:underline"
                     style={{ color: 'var(--brand-accent)' }}
                   >
-                    Poll Sync
+                    Poll
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => openPartnerDrawerEdit(p, 'profile')}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--text-primary)] hover:underline"
+                  >
+                    <Edit3 className="h-3 w-3" />
+                    <span>Edit</span>
+                  </button>
+                  {p.kind === 'external' && (
+                    <button
+                      type="button"
+                      onClick={() => requestConfirmPartnerDelete(p)}
+                      aria-label={`Archive or remove ${p.displayName}`}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--status-danger-text)] hover:underline"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      <span>Remove</span>
+                    </button>
+                  )}
                   {p.kind === 'external' && (
                     <select
                       value={p.status}
@@ -1695,6 +2175,7 @@ export const AdminConsoleView: React.FC = () => {
                       <option value="active">active</option>
                       <option value="sandbox">sandbox</option>
                       <option value="stub">stub</option>
+                      <option value="archived">archived</option>
                     </select>
                   )}
                 </div>
@@ -1901,7 +2382,8 @@ export const AdminConsoleView: React.FC = () => {
                     <th className="px-4 py-2 font-medium">Engine Profile</th>
                     <th className="px-4 py-2 font-medium">Encrypted Credentials</th>
                     <th className="px-4 py-2 font-medium">Opaque Webhook URL</th>
-                    <th className="px-4 py-2 font-medium">Health</th>
+                    <th className="px-4 py-2 font-medium">Status</th>
+                    <th className="px-4 py-2 font-medium text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -1926,7 +2408,39 @@ export const AdminConsoleView: React.FC = () => {
                         /api/webhooks/v1/{m.opaqueWebhookToken}
                       </td>
                       <td className="px-4 py-2.5">
-                        <StatusLabel label={m.lastHealthStatus || 'unchecked'} />
+                        <div className="flex items-center gap-1.5">
+                          <StatusLabel label={m.status || 'active'} />
+                          {m.lastHealthStatus && <StatusLabel label={m.lastHealthStatus} />}
+                        </div>
+                      </td>
+                      <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openBindingDrawerEdit(m)}
+                            className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                          >
+                            <Edit3 className="h-3 w-3" />
+                            <span>Edit</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleRotateBindingToken(m.id, m.tenantName)}
+                            title="Rotate opaque webhook token"
+                            className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            <span>Rotate Token</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => requestConfirmBindingDelete(m)}
+                            className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-1 text-[11px] text-[var(--status-danger-text)] hover:bg-[var(--status-danger-bg)]"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            <span>Remove</span>
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -2026,62 +2540,88 @@ export const AdminConsoleView: React.FC = () => {
 
           {/* Normalized Provider Mapping Table Viewer + Sync Health & Error Logs */}
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-            {partners.mappingSpecs && (
+            {Object.keys(mappingSpecsMap).length > 0 && (
               <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
-                <div className="border-b border-[var(--border-subtle)] px-5 py-3 flex items-center justify-between gap-2">
+                <div className="border-b border-[var(--border-subtle)] px-5 py-3 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-[var(--text-primary)]">
                     Normalized Status, Outcome &amp; Field Mapping Table
                   </span>
-                  <select
-                    value={selectedMappingSpec}
-                    onChange={(e) => setSelectedMappingSpec(e.target.value)}
-                    className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-1 font-mono text-[11px]"
-                  >
-                    {Object.keys(partners.mappingSpecs).map((code) => (
-                      <option key={code} value={code}>{code}</option>
-                    ))}
-                  </select>
-                </div>
-                {partners.mappingSpecs[selectedMappingSpec] && (
-                  <div className="p-4 space-y-3 text-xs">
-                    <div>
-                      <div className="text-[11px] font-semibold text-[var(--text-secondary)] mb-1">
-                        Provider Status → Internal Call Status
-                      </div>
-                      <div className="grid grid-cols-2 gap-1 font-mono text-[11px]">
-                        {Object.entries(partners.mappingSpecs[selectedMappingSpec].statusMap).map(([k, v]) => (
-                          <div key={k} className="rounded bg-[var(--bg-subtle)] px-2 py-1">
-                            {k} → <span className="text-[var(--text-primary)]">{v}</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[11px] font-semibold text-[var(--text-secondary)] mb-1">
-                        Provider Outcome → Tenant Disposition
-                      </div>
-                      <div className="grid grid-cols-2 gap-1 font-mono text-[11px]">
-                        {Object.entries(partners.mappingSpecs[selectedMappingSpec].outcomeMap).map(([k, v]) => (
-                          <div key={k} className="rounded bg-[var(--bg-subtle)] px-2 py-1">
-                            {k} → <span className="text-[var(--text-primary)]">{v}</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[11px] font-semibold text-[var(--text-secondary)] mb-1">
-                        Extracted Field Key Normalization
-                      </div>
-                      <div className="grid grid-cols-2 gap-1 font-mono text-[11px]">
-                        {Object.entries(partners.mappingSpecs[selectedMappingSpec].extractedFieldMap).map(([k, v]) => (
-                          <div key={k} className="rounded bg-[var(--bg-subtle)] px-2 py-1">
-                            {k} → <span className="text-[var(--text-primary)]">{v}</span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={selectedMappingSpec && mappingSpecsMap[selectedMappingSpec] ? selectedMappingSpec : Object.keys(mappingSpecsMap)[0]}
+                      onChange={(e) => setSelectedMappingSpec(e.target.value)}
+                      className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-1 font-mono text-[11px]"
+                    >
+                      {Object.values(mappingSpecsMap).map((spec) => (
+                        <option key={spec.providerCode} value={spec.providerCode}>
+                          {spec.providerLabel} ({spec.providerCode})
+                        </option>
+                      ))}
+                    </select>
+                    {(() => {
+                      const targetCode =
+                        selectedMappingSpec && mappingSpecsMap[selectedMappingSpec]
+                          ? selectedMappingSpec
+                          : Object.keys(mappingSpecsMap)[0];
+                      const targetProvider = partners.providers.find((pr) => pr.code === targetCode);
+                      return targetProvider ? (
+                        <button
+                          type="button"
+                          onClick={() => openPartnerDrawerEdit(targetProvider, 'mappings')}
+                          className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+                        >
+                          <Sliders className="h-3 w-3" />
+                          <span>Edit Rules</span>
+                        </button>
+                      ) : null;
+                    })()}
                   </div>
-                )}
+                </div>
+                {(() => {
+                  const activeSpec =
+                    mappingSpecsMap[selectedMappingSpec] || Object.values(mappingSpecsMap)[0];
+                  if (!activeSpec) return null;
+                  return (
+                    <div className="p-4 space-y-3 text-xs">
+                      <div>
+                        <div className="text-[11px] font-semibold text-[var(--text-secondary)] mb-1">
+                          Provider Status → Internal Call Status
+                        </div>
+                        <div className="grid grid-cols-2 gap-1 font-mono text-[11px]">
+                          {Object.entries(activeSpec.statuses || {}).map(([k, v]) => (
+                            <div key={k} className="rounded bg-[var(--bg-subtle)] px-2 py-1">
+                              {k} → <span className="text-[var(--text-primary)]">{v}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] font-semibold text-[var(--text-secondary)] mb-1">
+                          Provider Outcome → Tenant Disposition
+                        </div>
+                        <div className="grid grid-cols-2 gap-1 font-mono text-[11px]">
+                          {Object.entries(activeSpec.outcomes || {}).map(([k, v]) => (
+                            <div key={k} className="rounded bg-[var(--bg-subtle)] px-2 py-1">
+                              {k} → <span className="text-[var(--text-primary)]">{v}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-[11px] font-semibold text-[var(--text-secondary)] mb-1">
+                          Extracted Field Key Normalization
+                        </div>
+                        <div className="grid grid-cols-2 gap-1 font-mono text-[11px]">
+                          {Object.entries(activeSpec.extractedFields || {}).map(([k, v]) => (
+                            <div key={k} className="rounded bg-[var(--bg-subtle)] px-2 py-1">
+                              {k} → <span className="text-[var(--text-primary)]">{v}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             )}
 
@@ -2510,6 +3050,502 @@ export const AdminConsoleView: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Partner Create / Edit Slide-Over Drawer */}
+      <EditDrawer
+        open={Boolean(partnerDrawer?.open)}
+        onClose={() => setPartnerDrawer(null)}
+        title={
+          partnerDrawer?.mode === 'create'
+            ? 'Register External Voice Partner'
+            : `Edit Partner: ${partnerDrawer?.displayName || partnerDrawer?.code || ''}`
+        }
+        subtitle="Configure partner profile, adapter capabilities, endpoint defaults, and call/outcome normalization dictionaries."
+        submitLabel={partnerDrawer?.mode === 'create' ? 'Register Partner' : 'Save Partner Changes'}
+        onSubmit={handleSavePartnerDrawer}
+        saving={savingPartnerDrawer}
+        error={partnerDrawerError}
+        widthClass="max-w-2xl"
+      >
+        {partnerDrawer && (
+          <div className="space-y-4">
+            <div className="flex items-center gap-4 border-b border-[var(--border-subtle)] text-xs font-medium">
+              <button
+                type="button"
+                onClick={() => setPartnerDrawer({ ...partnerDrawer, tab: 'profile' })}
+                className="pb-2 border-b-2 transition-colors"
+                style={{
+                  borderColor: partnerDrawer.tab === 'profile' ? 'var(--brand-primary)' : 'transparent',
+                  color: partnerDrawer.tab === 'profile' ? 'var(--text-primary)' : 'var(--text-secondary)',
+                }}
+              >
+                Profile &amp; Capabilities
+              </button>
+              <button
+                type="button"
+                onClick={() => setPartnerDrawer({ ...partnerDrawer, tab: 'mappings' })}
+                className="pb-2 border-b-2 transition-colors"
+                style={{
+                  borderColor: partnerDrawer.tab === 'mappings' ? 'var(--brand-primary)' : 'transparent',
+                  color: partnerDrawer.tab === 'mappings' ? 'var(--text-primary)' : 'var(--text-secondary)',
+                }}
+              >
+                Normalization Mappings
+              </button>
+            </div>
+
+            {partnerDrawer.tab === 'profile' ? (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs text-[var(--text-secondary)] mb-1">Partner Code (snake_case)</label>
+                    <input
+                      required
+                      disabled={partnerDrawer.mode === 'edit'}
+                      value={partnerDrawer.code}
+                      onChange={(e) => setPartnerDrawer({ ...partnerDrawer, code: e.target.value })}
+                      placeholder="custom_voice_partner"
+                      className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs disabled:opacity-60"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[var(--text-secondary)] mb-1">Operational Mode</label>
+                    <select
+                      value={partnerDrawer.status}
+                      onChange={(e) =>
+                        setPartnerDrawer({
+                          ...partnerDrawer,
+                          status: e.target.value as 'active' | 'sandbox' | 'stub' | 'archived',
+                        })
+                      }
+                      className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                    >
+                      <option value="active">Active Production</option>
+                      <option value="sandbox">Sandbox Mode</option>
+                      <option value="stub">Stub Adapter</option>
+                      {partnerDrawer.code !== 'native_voicebot' && <option value="archived">Archived</option>}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs text-[var(--text-secondary)] mb-1">
+                    Display Name (Admin Governance Only)
+                  </label>
+                  <input
+                    required
+                    value={partnerDrawer.displayName}
+                    onChange={(e) => setPartnerDrawer({ ...partnerDrawer, displayName: e.target.value })}
+                    placeholder="Enterprise Telephony Partner"
+                    className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="sm:col-span-2">
+                    <label className="block text-xs text-[var(--text-secondary)] mb-1">
+                      Default API Base URL (HTTPS, optional)
+                    </label>
+                    <input
+                      value={partnerDrawer.defaultBaseUrl}
+                      onChange={(e) => setPartnerDrawer({ ...partnerDrawer, defaultBaseUrl: e.target.value })}
+                      placeholder="https://api.partner-gateway.example/v1"
+                      className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-[var(--text-secondary)] mb-1">API Timeout (ms)</label>
+                    <input
+                      type="number"
+                      min={1000}
+                      max={60000}
+                      value={partnerDrawer.defaultTimeoutMs}
+                      onChange={(e) =>
+                        setPartnerDrawer({ ...partnerDrawer, defaultTimeoutMs: Number(e.target.value) || 15000 })
+                      }
+                      className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-[var(--text-secondary)] mb-2">
+                    Supported Adapter Capabilities
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {[
+                      { key: 'outboundBatch', label: 'Outbound Batch' },
+                      { key: 'inboundDid', label: 'Inbound DID' },
+                      { key: 'webhooks', label: 'Webhook Ingress' },
+                      { key: 'pollingFallback', label: 'Polling Fallback' },
+                      { key: 'streaming', label: 'Live Streaming' },
+                      { key: 'webTestCalls', label: 'Web Test Calls' },
+                    ].map((cap) => (
+                      <label
+                        key={cap.key}
+                        className="flex items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={Boolean(partnerDrawer.capFlags[cap.key])}
+                          onChange={(e) =>
+                            setPartnerDrawer({
+                              ...partnerDrawer,
+                              capFlags: { ...partnerDrawer.capFlags, [cap.key]: e.target.checked },
+                            })
+                          }
+                        />
+                        <span>{cap.label}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-5 text-xs">
+                <p className="text-[11px] text-[var(--text-secondary)]">
+                  Map upstream partner status codes, outcomes, and extracted payload keys to standardized Flow Comm internal schemas.
+                </p>
+
+                {/* Status Mappings */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-[var(--text-primary)]">Provider Status → Internal Call Status</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPartnerDrawer({
+                          ...partnerDrawer,
+                          statusRows: [...partnerDrawer.statusRows, { ext: '', internal: 'completed' }],
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-1 text-[11px] hover:bg-[var(--bg-subtle)]"
+                    >
+                      <Plus className="h-3 w-3" /> Add Status
+                    </button>
+                  </div>
+                  <div className="space-y-1.5">
+                    {partnerDrawer.statusRows.map((row, idx) => (
+                      <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+                        <input
+                          value={row.ext}
+                          onChange={(e) => {
+                            const next = [...partnerDrawer.statusRows];
+                            next[idx] = { ...row, ext: e.target.value };
+                            setPartnerDrawer({ ...partnerDrawer, statusRows: next });
+                          }}
+                          placeholder="upstream_status_key"
+                          className="col-span-6 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-[11px]"
+                        />
+                        <select
+                          value={row.internal}
+                          onChange={(e) => {
+                            const next = [...partnerDrawer.statusRows];
+                            next[idx] = { ...row, internal: e.target.value };
+                            setPartnerDrawer({ ...partnerDrawer, statusRows: next });
+                          }}
+                          className="col-span-5 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-1.5 font-mono text-[11px]"
+                        >
+                          <option value="completed">completed</option>
+                          <option value="busy">busy</option>
+                          <option value="no_answer">no_answer</option>
+                          <option value="failed">failed</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPartnerDrawer({
+                              ...partnerDrawer,
+                              statusRows: partnerDrawer.statusRows.filter((_, i) => i !== idx),
+                            })
+                          }
+                          aria-label="Remove status rule"
+                          className="col-span-1 flex justify-center text-[var(--status-danger-text)]"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Outcome Mappings */}
+                <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-[var(--text-primary)]">Provider Outcome → Tenant Disposition</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPartnerDrawer({
+                          ...partnerDrawer,
+                          outcomeRows: [...partnerDrawer.outcomeRows, { ext: '', internal: 'Interested' }],
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-1 text-[11px] hover:bg-[var(--bg-subtle)]"
+                    >
+                      <Plus className="h-3 w-3" /> Add Outcome
+                    </button>
+                  </div>
+                  <div className="space-y-1.5">
+                    {partnerDrawer.outcomeRows.map((row, idx) => (
+                      <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+                        <input
+                          value={row.ext}
+                          onChange={(e) => {
+                            const next = [...partnerDrawer.outcomeRows];
+                            next[idx] = { ...row, ext: e.target.value };
+                            setPartnerDrawer({ ...partnerDrawer, outcomeRows: next });
+                          }}
+                          placeholder="upstream_outcome_key"
+                          className="col-span-6 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-[11px]"
+                        />
+                        <select
+                          value={row.internal}
+                          onChange={(e) => {
+                            const next = [...partnerDrawer.outcomeRows];
+                            next[idx] = { ...row, internal: e.target.value };
+                            setPartnerDrawer({ ...partnerDrawer, outcomeRows: next });
+                          }}
+                          className="col-span-5 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-1.5 text-[11px]"
+                        >
+                          <option value="Interested">Interested</option>
+                          <option value="Callback Scheduled">Callback Scheduled</option>
+                          <option value="Follow Up">Follow Up</option>
+                          <option value="Not Interested">Not Interested</option>
+                          <option value="DND / Opt-Out">DND / Opt-Out</option>
+                          <option value="Busy / No Answer">Busy / No Answer</option>
+                          <option value="Wrong Number">Wrong Number</option>
+                        </select>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPartnerDrawer({
+                              ...partnerDrawer,
+                              outcomeRows: partnerDrawer.outcomeRows.filter((_, i) => i !== idx),
+                            })
+                          }
+                          aria-label="Remove outcome rule"
+                          className="col-span-1 flex justify-center text-[var(--status-danger-text)]"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Extracted Field Mappings */}
+                <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
+                  <div className="flex items-center justify-between">
+                    <span className="font-semibold text-[var(--text-primary)]">Extracted Payload Key Normalization</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPartnerDrawer({
+                          ...partnerDrawer,
+                          fieldRows: [...partnerDrawer.fieldRows, { ext: '', internal: 'ai_outcome' }],
+                        })
+                      }
+                      className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] px-2 py-1 text-[11px] hover:bg-[var(--bg-subtle)]"
+                    >
+                      <Plus className="h-3 w-3" /> Add Field
+                    </button>
+                  </div>
+                  <div className="space-y-1.5">
+                    {partnerDrawer.fieldRows.map((row, idx) => (
+                      <div key={idx} className="grid grid-cols-12 gap-2 items-center">
+                        <input
+                          value={row.ext}
+                          onChange={(e) => {
+                            const next = [...partnerDrawer.fieldRows];
+                            next[idx] = { ...row, ext: e.target.value };
+                            setPartnerDrawer({ ...partnerDrawer, fieldRows: next });
+                          }}
+                          placeholder="upstream_payload_key"
+                          className="col-span-6 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-[11px]"
+                        />
+                        <input
+                          value={row.internal}
+                          onChange={(e) => {
+                            const next = [...partnerDrawer.fieldRows];
+                            next[idx] = { ...row, internal: e.target.value };
+                            setPartnerDrawer({ ...partnerDrawer, fieldRows: next });
+                          }}
+                          placeholder="target_var (e.g. preferred_slot)"
+                          className="col-span-5 rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-[11px]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPartnerDrawer({
+                              ...partnerDrawer,
+                              fieldRows: partnerDrawer.fieldRows.filter((_, i) => i !== idx),
+                            })
+                          }
+                          aria-label="Remove field rule"
+                          className="col-span-1 flex justify-center text-[var(--status-danger-text)]"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </EditDrawer>
+
+      {/* Tenant Provider Binding Edit Drawer */}
+      <EditDrawer
+        open={Boolean(bindingDrawer?.open)}
+        onClose={() => setBindingDrawer(null)}
+        title={`Edit Binding: ${bindingDrawer?.tenantName || ''}`}
+        subtitle="Update assigned voice adapter, modular engine drivers, rate limit, operational status, or rotate encrypted credentials."
+        submitLabel="Save Binding"
+        onSubmit={handleSaveBindingDrawer}
+        saving={savingBindingDrawer}
+        error={bindingDrawerError}
+      >
+        {bindingDrawer && (
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[var(--text-secondary)] mb-1">Voice Provider Adapter</label>
+                <select
+                  value={bindingDrawer.providerCode}
+                  onChange={(e) => setBindingDrawer({ ...bindingDrawer, providerCode: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2"
+                >
+                  {(partners?.providers || []).map((p) => (
+                    <option key={p.code} value={p.code}>
+                      {p.displayName} ({p.status})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[var(--text-secondary)] mb-1">Binding Status</label>
+                <select
+                  value={bindingDrawer.status}
+                  onChange={(e) =>
+                    setBindingDrawer({ ...bindingDrawer, status: e.target.value as 'active' | 'paused' })
+                  }
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2"
+                >
+                  <option value="active">Active</option>
+                  <option value="paused">Paused</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[var(--text-secondary)] mb-1">STT Driver</label>
+                <select
+                  value={bindingDrawer.sttDriver}
+                  onChange={(e) => setBindingDrawer({ ...bindingDrawer, sttDriver: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2"
+                >
+                  {(partners?.driverCatalog?.stt || []).map((d) => (
+                    <option key={d.code} value={d.code}>{d.label}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[var(--text-secondary)] mb-1">LLM Driver</label>
+                <select
+                  value={bindingDrawer.llmDriver}
+                  onChange={(e) => setBindingDrawer({ ...bindingDrawer, llmDriver: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2"
+                >
+                  {(partners?.driverCatalog?.llm || []).map((d) => (
+                    <option key={d.code} value={d.code}>{d.label}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[var(--text-secondary)] mb-1">TTS Voice Driver</label>
+                <select
+                  value={bindingDrawer.ttsDriver}
+                  onChange={(e) => setBindingDrawer({ ...bindingDrawer, ttsDriver: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2"
+                >
+                  {(partners?.driverCatalog?.tts || []).map((d) => (
+                    <option key={d.code} value={d.code}>{d.label}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[var(--text-secondary)] mb-1">Rate Limit (req/s)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={bindingDrawer.rateLimitPerSec}
+                  onChange={(e) =>
+                    setBindingDrawer({ ...bindingDrawer, rateLimitPerSec: Number(e.target.value) || 20 })
+                  }
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="border-t border-[var(--border-subtle)] pt-3 space-y-3">
+              <div className="flex items-center gap-1.5 font-semibold text-[var(--text-primary)]">
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>Credential Rotation (AES-256-GCM Encrypted)</span>
+              </div>
+              <input
+                value={bindingDrawer.baseUrl}
+                onChange={(e) => setBindingDrawer({ ...bindingDrawer, baseUrl: e.target.value })}
+                placeholder="Override Partner Base URL (https://..., leave blank to keep)"
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs"
+              />
+              <input
+                type="password"
+                autoComplete="new-password"
+                value={bindingDrawer.apiKey}
+                onChange={(e) => setBindingDrawer({ ...bindingDrawer, apiKey: e.target.value })}
+                placeholder="New API Key (leave blank to keep stored key)"
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs"
+              />
+              <input
+                type="password"
+                autoComplete="new-password"
+                value={bindingDrawer.webhookSecret}
+                onChange={(e) => setBindingDrawer({ ...bindingDrawer, webhookSecret: e.target.value })}
+                placeholder="New Webhook HMAC Secret (leave blank to keep stored)"
+                className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs"
+              />
+              <label className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={bindingDrawer.replaceCredentials}
+                  onChange={(e) => setBindingDrawer({ ...bindingDrawer, replaceCredentials: e.target.checked })}
+                />
+                <span>Replace all existing stored keys instead of merging</span>
+              </label>
+            </div>
+          </div>
+        )}
+      </EditDrawer>
+
+      {/* Dependency-Aware Archive / Remove Confirmation */}
+      <ConfirmActionModal
+        open={Boolean(confirmTarget)}
+        onClose={() => setConfirmTarget(null)}
+        title={confirmTarget?.title || 'Confirm Action'}
+        description={confirmTarget?.description || ''}
+        archiveLabel={confirmTarget?.kind === 'binding' ? 'Pause Binding' : 'Archive Partner'}
+        confirmDeleteLabel={confirmTarget?.kind === 'binding' ? 'Remove Binding' : 'Delete Permanently'}
+        dependencyWarning={confirmTarget?.conflict || null}
+        busyAction={confirmTarget?.busy || null}
+        error={confirmTarget?.error || null}
+        onArchive={() => void executeConfirmAction('archive')}
+        onConfirmDelete={() => void executeConfirmAction('delete')}
+      />
     </div>
   );
 };

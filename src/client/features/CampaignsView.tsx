@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
-import { Activity, Pause, Play, Plus, RefreshCw, Square, Zap } from 'lucide-react';
-import { useAuth } from '../context/AuthContext.tsx';
+import { Activity, Edit3, Pause, Play, Plus, RefreshCw, Square, Trash2, Zap } from 'lucide-react';
+import { ApiError, useAuth } from '../context/AuthContext.tsx';
 import { StatusLabel } from '../components/StatusBadge.tsx';
+import { EditDrawer } from '../components/EditDrawer.tsx';
+import { ConfirmActionModal, DependencyConflictState } from '../components/ConfirmActionModal.tsx';
 
 interface CampaignMonitor {
   campaignId: number;
@@ -109,7 +111,36 @@ export const CampaignsView: React.FC = () => {
   const [selectedCampaignId, setSelectedCampaignId] = useState<number | null>(null);
   const [activeMonitor, setActiveMonitor] = useState<CampaignMonitor | null>(null);
   const [bypassWindowOnManualBatch, setBypassWindowOnManualBatch] = useState(true);
+  const [showArchived, setShowArchived] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
+
+  const [editDrawer, setEditDrawer] = useState<{
+    id: number;
+    wasRunning: boolean;
+    name: string;
+    agentId: number;
+    listId: number;
+    status: 'draft' | 'paused' | 'stopped' | 'archived';
+    callingWindowStart: string;
+    callingWindowEnd: string;
+    callingDays: string[];
+    maxRetries: number;
+    retryIntervalMin: number;
+    retryableStatuses: string[];
+    retryBackoffType: 'exponential' | 'fixed';
+    concurrencyCap: number;
+    callerId: string;
+    scheduledStartLocal: string;
+  } | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+
+  const [confirmCampaign, setConfirmCampaign] = useState<{
+    campaign: Campaign;
+    conflict: DependencyConflictState | null;
+    busy: 'archive' | 'delete' | null;
+    error: string | null;
+  } | null>(null);
 
   const [form, setForm] = useState({
     name: '',
@@ -281,8 +312,124 @@ export const CampaignsView: React.FC = () => {
     }
   };
 
+  const toLocalDateTimeInput = (iso?: string | null) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return '';
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+
+  const openEditCampaign = (c: Campaign) => {
+    setEditError(null);
+    const editableStatus: 'draft' | 'paused' | 'stopped' | 'archived' =
+      c.status === 'draft' || c.status === 'paused' || c.status === 'stopped' || c.status === 'archived'
+        ? c.status
+        : 'paused';
+    setEditDrawer({
+      id: c.id,
+      wasRunning: c.status === 'running',
+      name: c.name,
+      agentId: c.agentId,
+      listId: c.listId,
+      status: editableStatus,
+      callingWindowStart: c.callingWindowStart,
+      callingWindowEnd: c.callingWindowEnd,
+      callingDays: c.callingDaysJson && c.callingDaysJson.length > 0 ? [...c.callingDaysJson] : ['mon', 'tue', 'wed', 'thu', 'fri', 'sat'],
+      maxRetries: c.maxRetries,
+      retryIntervalMin: c.retryIntervalMin,
+      retryableStatuses:
+        c.retryableStatusesJson && c.retryableStatusesJson.length > 0
+          ? [...c.retryableStatusesJson]
+          : ['busy', 'no_answer', 'failed'],
+      retryBackoffType: c.retryBackoffType === 'fixed' ? 'fixed' : 'exponential',
+      concurrencyCap: c.concurrencyCap,
+      callerId: c.callerId,
+      scheduledStartLocal: toLocalDateTimeInput(c.scheduledStartAt),
+    });
+  };
+
+  const handleSaveCampaignEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editDrawer) return;
+    setSavingEdit(true);
+    setEditError(null);
+    try {
+      const payload: Record<string, unknown> = {
+        name: editDrawer.name.trim(),
+        agentId: editDrawer.agentId,
+        listId: editDrawer.listId,
+        callingWindowStart: editDrawer.callingWindowStart,
+        callingWindowEnd: editDrawer.callingWindowEnd,
+        callingDays: editDrawer.callingDays,
+        maxRetries: Number(editDrawer.maxRetries),
+        retryIntervalMin: Number(editDrawer.retryIntervalMin),
+        retryableStatuses: editDrawer.retryableStatuses,
+        retryBackoffType: editDrawer.retryBackoffType,
+        concurrencyCap: Number(editDrawer.concurrencyCap),
+        callerId: editDrawer.callerId.trim(),
+        scheduledStartAt: editDrawer.scheduledStartLocal ? new Date(editDrawer.scheduledStartLocal).toISOString() : null,
+      };
+      if (!editDrawer.wasRunning) {
+        payload.status = editDrawer.status;
+      }
+      await apiFetch(`/api/campaigns/${editDrawer.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      setBanner(`Campaign "${editDrawer.name.trim()}" updated and propagated to dialing workers.`);
+      setEditDrawer(null);
+      await load();
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'Unable to save campaign changes.');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const executeCampaignArchiveOrDelete = async (mode: 'archive' | 'delete') => {
+    if (!confirmCampaign) return;
+    setConfirmCampaign((prev) => (prev ? { ...prev, busy: mode, error: null } : null));
+    try {
+      const isForce = mode === 'delete' && confirmCampaign.conflict !== null;
+      const qs = mode === 'archive' ? '?mode=archive' : isForce ? '?force=true' : '';
+      await apiFetch(`/api/campaigns/${confirmCampaign.campaign.id}${qs}`, { method: 'DELETE' });
+      setBanner(
+        mode === 'archive'
+          ? `Campaign "${confirmCampaign.campaign.name}" archived and pending jobs halted.`
+          : `Campaign "${confirmCampaign.campaign.name}" permanently deleted.`
+      );
+      setConfirmCampaign(null);
+      await load();
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409 && err.code === 'FC_HAS_DEPENDENCIES') {
+        const body = err.data || {};
+        setConfirmCampaign((prev) =>
+          prev
+            ? {
+                ...prev,
+                busy: null,
+                conflict: {
+                  message: err.message,
+                  canArchive: Boolean(body.canArchive ?? true),
+                  allowForceDelete: Boolean(body.allowForceDelete),
+                  dependencyCount: typeof body.dependencyCount === 'number' ? body.dependencyCount : undefined,
+                },
+              }
+            : null
+        );
+        return;
+      }
+      setConfirmCampaign((prev) =>
+        prev ? { ...prev, busy: null, error: err instanceof Error ? err.message : 'Unable to update campaign.' } : null
+      );
+    }
+  };
+
   const agentName = (id: number) => agents.find((a) => a.id === id)?.name || `Agent #${id}`;
   const listName = (id: number) => lists.find((l) => l.id === id)?.name || `List #${id}`;
+  const visibleCampaigns = showArchived ? campaigns : campaigns.filter((c) => c.status !== 'archived');
+  const archivedCount = campaigns.filter((c) => c.status === 'archived').length;
   const selectedCampaign = campaigns.find((c) => c.id === selectedCampaignId) || null;
 
   return (
@@ -296,17 +443,28 @@ export const CampaignsView: React.FC = () => {
             Timezone-governed calling windows, exponential retries, DND gating, and &lt;60s pause/resume/stop control
           </p>
         </div>
-        {canControl && (
-          <button
-            type="button"
-            onClick={() => setShowCreate((s) => !s)}
-            className="inline-flex items-center gap-2 rounded-md px-3.5 py-2 text-xs font-medium text-white transition-colors whitespace-nowrap shrink-0"
-            style={{ backgroundColor: 'var(--brand-primary)' }}
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>{showCreate ? 'Close Builder' : 'New Campaign'}</span>
-          </button>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {archivedCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowArchived((v) => !v)}
+              className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] whitespace-nowrap"
+            >
+              {showArchived ? 'Hide Archived' : `Show Archived (${archivedCount})`}
+            </button>
+          )}
+          {canControl && (
+            <button
+              type="button"
+              onClick={() => setShowCreate((s) => !s)}
+              className="inline-flex items-center gap-2 rounded-md px-3.5 py-2 text-xs font-medium text-white transition-colors whitespace-nowrap shrink-0"
+              style={{ backgroundColor: 'var(--brand-primary)' }}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>{showCreate ? 'Close Builder' : 'New Campaign'}</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {banner && (
@@ -533,9 +691,9 @@ export const CampaignsView: React.FC = () => {
       <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
         {loading ? (
           <div className="p-8 text-xs text-[var(--text-secondary)]">Loading campaigns...</div>
-        ) : campaigns.length === 0 ? (
+        ) : visibleCampaigns.length === 0 ? (
           <div className="p-8 text-center text-xs text-[var(--text-secondary)]">
-            No campaigns configured yet. Click New Campaign to begin.
+            No active campaigns found. Click New Campaign to begin{archivedCount > 0 ? ' or show archived campaigns.' : '.'}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -551,7 +709,7 @@ export const CampaignsView: React.FC = () => {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
-                {campaigns.map((c) => {
+                {visibleCampaigns.map((c) => {
                   const isSel = selectedCampaignId === c.id;
                   const m = c.monitor;
                   return (
@@ -628,6 +786,30 @@ export const CampaignsView: React.FC = () => {
                             >
                               <Zap className="h-3 w-3" />
                               <span>Dispatch Batch</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openEditCampaign(c)}
+                              className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--brand-primary)] hover:bg-[var(--bg-subtle)] whitespace-nowrap"
+                              title="Edit campaign configuration"
+                            >
+                              <Edit3 className="h-3 w-3" />
+                              <span>Edit</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setConfirmCampaign({
+                                  campaign: c,
+                                  conflict: null,
+                                  busy: null,
+                                  error: null,
+                                })
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 text-[var(--status-danger-text)] hover:bg-[var(--bg-subtle)]"
+                              title="Archive or delete campaign"
+                            >
+                              <Trash2 className="h-3 w-3" />
                             </button>
                           </div>
                         ) : (
@@ -764,6 +946,240 @@ export const CampaignsView: React.FC = () => {
           </div>
         </section>
       )}
+
+      <EditDrawer
+        open={Boolean(editDrawer)}
+        onClose={() => setEditDrawer(null)}
+        title={editDrawer ? `Edit Campaign — ${editDrawer.name}` : 'Edit Campaign'}
+        subtitle="Update agent assignment, lead list, calling hours, retry policy, and concurrency limits."
+        submitLabel="Save Campaign Changes"
+        onSubmit={(e) => void handleSaveCampaignEdit(e)}
+        saving={savingEdit}
+        error={editError}
+      >
+        {editDrawer && (
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="sm:col-span-2">
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Campaign Name</label>
+                <input
+                  required
+                  value={editDrawer.name}
+                  onChange={(e) => setEditDrawer({ ...editDrawer, name: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-primary)]"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Voice Agent</label>
+                <select
+                  value={editDrawer.agentId}
+                  onChange={(e) => setEditDrawer({ ...editDrawer, agentId: Number(e.target.value) })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-primary)]"
+                >
+                  {agents.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Lead List</label>
+                <select
+                  value={editDrawer.listId}
+                  onChange={(e) => setEditDrawer({ ...editDrawer, listId: Number(e.target.value) })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-primary)]"
+                >
+                  {lists.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.name} ({l.validRows} leads)
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Campaign Status</label>
+                {editDrawer.wasRunning ? (
+                  <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-[11px] text-[var(--text-secondary)]">
+                    Currently running — use Pause or Stop controls to change status.
+                  </div>
+                ) : (
+                  <select
+                    value={editDrawer.status}
+                    onChange={(e) =>
+                      setEditDrawer({ ...editDrawer, status: e.target.value as 'draft' | 'paused' | 'stopped' | 'archived' })
+                    }
+                    className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="draft">Draft</option>
+                    <option value="paused">Paused</option>
+                    <option value="stopped">Stopped</option>
+                    <option value="archived">Archived</option>
+                  </select>
+                )}
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Caller ID</label>
+                <input
+                  required
+                  value={editDrawer.callerId}
+                  onChange={(e) => setEditDrawer({ ...editDrawer, callerId: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Window Start</label>
+                <input
+                  type="time"
+                  value={editDrawer.callingWindowStart}
+                  onChange={(e) => setEditDrawer({ ...editDrawer, callingWindowStart: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Window End</label>
+                <input
+                  type="time"
+                  value={editDrawer.callingWindowEnd}
+                  onChange={(e) => setEditDrawer({ ...editDrawer, callingWindowEnd: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Concurrency Cap</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={100}
+                  value={editDrawer.concurrencyCap}
+                  onChange={(e) => setEditDrawer({ ...editDrawer, concurrencyCap: Number(e.target.value) })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Scheduled Start (Optional)</label>
+                <input
+                  type="datetime-local"
+                  value={editDrawer.scheduledStartLocal}
+                  onChange={(e) => setEditDrawer({ ...editDrawer, scheduledStartLocal: e.target.value })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-xs text-[var(--text-primary)]"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Max Retries</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={5}
+                  value={editDrawer.maxRetries}
+                  onChange={(e) => setEditDrawer({ ...editDrawer, maxRetries: Number(e.target.value) })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-2 font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Retry Gap (min)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={1440}
+                  value={editDrawer.retryIntervalMin}
+                  onChange={(e) => setEditDrawer({ ...editDrawer, retryIntervalMin: Number(e.target.value) })}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-2 font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-[var(--text-secondary)] mb-1">Backoff Strategy</label>
+                <select
+                  value={editDrawer.retryBackoffType}
+                  onChange={(e) =>
+                    setEditDrawer({ ...editDrawer, retryBackoffType: e.target.value as 'exponential' | 'fixed' })
+                  }
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs"
+                >
+                  <option value="exponential">Exponential</option>
+                  <option value="fixed">Fixed</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1.5">Allowed Calling Days</label>
+              <div className="flex flex-wrap gap-1.5">
+                {ALL_DAYS.map((d) => {
+                  const active = editDrawer.callingDays.includes(d.key);
+                  return (
+                    <button
+                      key={d.key}
+                      type="button"
+                      onClick={() => {
+                        const exists = editDrawer.callingDays.includes(d.key);
+                        if (exists && editDrawer.callingDays.length === 1) return;
+                        setEditDrawer({
+                          ...editDrawer,
+                          callingDays: exists
+                            ? editDrawer.callingDays.filter((x) => x !== d.key)
+                            : [...editDrawer.callingDays, d.key],
+                        });
+                      }}
+                      className="rounded px-2.5 py-1 text-[11px] font-medium border"
+                      style={{
+                        backgroundColor: active ? 'var(--brand-primary)' : 'var(--bg-subtle)',
+                        color: active ? '#FFFFFF' : 'var(--text-secondary)',
+                        borderColor: active ? 'var(--brand-primary)' : 'var(--border-subtle)',
+                      }}
+                    >
+                      {d.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div>
+              <label className="block font-medium text-[var(--text-secondary)] mb-1.5">Retryable Call Outcomes</label>
+              <div className="flex flex-wrap gap-3">
+                {RETRY_STATUS_OPTS.map((st) => (
+                  <label key={st.key} className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={editDrawer.retryableStatuses.includes(st.key)}
+                      onChange={() => {
+                        const exists = editDrawer.retryableStatuses.includes(st.key);
+                        setEditDrawer({
+                          ...editDrawer,
+                          retryableStatuses: exists
+                            ? editDrawer.retryableStatuses.filter((s) => s !== st.key)
+                            : [...editDrawer.retryableStatuses, st.key],
+                        });
+                      }}
+                    />
+                    <span>{st.label}</span>
+                  </label>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </EditDrawer>
+
+      <ConfirmActionModal
+        open={Boolean(confirmCampaign)}
+        onClose={() => setConfirmCampaign(null)}
+        title={confirmCampaign ? `Archive or Delete "${confirmCampaign.campaign.name}"` : 'Archive or Delete Campaign'}
+        description="Archiving halts queued dialing jobs and hides the campaign from active lists while keeping call records and analytics intact."
+        archiveLabel="Archive Campaign"
+        confirmDeleteLabel="Delete Permanently"
+        canArchive={confirmCampaign?.campaign.status !== 'archived'}
+        allowDelete={confirmCampaign?.campaign.status !== 'running'}
+        dependencyWarning={confirmCampaign?.conflict || null}
+        busyAction={confirmCampaign?.busy || null}
+        error={confirmCampaign?.error || null}
+        onArchive={() => void executeCampaignArchiveOrDelete('archive')}
+        onConfirmDelete={() => void executeCampaignArchiveOrDelete('delete')}
+      />
     </div>
   );
 };

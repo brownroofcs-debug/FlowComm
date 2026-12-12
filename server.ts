@@ -3,6 +3,7 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApiApp } from './src/server/app.ts';
+import { attachLiveVoiceWebSocket } from './src/server/lib/live-voice-ws.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = 3000;
@@ -25,9 +26,10 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Flow Comm server listening on port ${PORT}`);
   });
+  attachLiveVoiceWebSocket(server);
 }
 
 startServer();
