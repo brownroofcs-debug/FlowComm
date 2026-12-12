@@ -3,6 +3,14 @@ import { GoogleGenAI, Modality, ThinkingLevel, type FunctionDeclaration } from '
 import { and, eq } from 'drizzle-orm';
 import { db } from '../../db/index.ts';
 import { tenantProviderConfigs, voiceProviders } from '../../db/schema.ts';
+import {
+  DEFAULT_BEHAVIOR_CONFIG,
+  LANGUAGE_CATALOG,
+  getLanguageCatalogEntry,
+  resolveCanonicalLanguageCode,
+  type GuardrailsConfig,
+  type LanguagePolicyConfig,
+} from '../../shared/agent-studio.ts';
 import type {
   LlmDriver,
   NativeEngineProfile,
@@ -63,6 +71,7 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): P
 }
 
 const ttsModelCooldownUntil = new Map<string, number>();
+const llmModelCooldownUntil = new Map<string, number>();
 
 function isTtsModelInCooldown(model: string): boolean {
   const until = ttsModelCooldownUntil.get(model);
@@ -81,6 +90,26 @@ function noteTtsModelError(model: string, err: unknown): void {
     ttsModelCooldownUntil.set(model, Date.now() + (isDaily ? 10 * 60_000 : 60_000));
   } else if (msg.includes('503') || msg.toLowerCase().includes('unavailable')) {
     ttsModelCooldownUntil.set(model, Date.now() + 20_000);
+  }
+}
+
+function isLlmModelInCooldown(model: string): boolean {
+  const until = llmModelCooldownUntil.get(model);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    llmModelCooldownUntil.delete(model);
+    return false;
+  }
+  return true;
+}
+
+function noteLlmModelError(model: string, err: unknown): void {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED') || msg.toLowerCase().includes('quota')) {
+    const isDaily = msg.includes('PerDay') || msg.includes('per day');
+    llmModelCooldownUntil.set(model, Date.now() + (isDaily ? 10 * 60_000 : 90_000));
+  } else if (msg.includes('503') || msg.toLowerCase().includes('unavailable')) {
+    llmModelCooldownUntil.set(model, Date.now() + 20_000);
   }
 }
 
@@ -1106,19 +1135,7 @@ export function buildAdminDriverCatalog(credentials: Record<string, string> = {}
     stt,
     llm,
     tts,
-    languages: [
-      'en-IN / hi-IN',
-      'en-IN',
-      'hi-IN',
-      'en-US',
-      'en-GB',
-      'ta-IN',
-      'te-IN',
-      'kn-IN',
-      'mr-IN',
-      'bn-IN',
-      'gu-IN',
-    ],
+    languages: ['en-IN / hi-IN', ...LANGUAGE_CATALOG.map((l) => l.code)],
   };
 }
 
@@ -1665,6 +1682,8 @@ export async function transcribeAudioTurn(params: {
   languageCode: string;
   wavBuffer: Buffer;
   credentials?: Record<string, string>;
+  supportedLanguages?: string[];
+  allowCodeMixing?: boolean;
 }): Promise<{ text: string; sttUsed: SttDriver }> {
   const keys = getEffectiveCredentials(params.credentials);
 
@@ -1789,39 +1808,88 @@ export async function transcribeAudioTurn(params: {
   }
 
   if (keys.geminiKey) {
-    const gemini = getGeminiClient(keys.geminiKey);
-    const normalizedLocale = normalizeSarvamLanguageCode(params.languageCode);
-    const sttInstruction = `Transcribe the spoken caller utterance verbatim in plain text (expected language locale: ${normalizedLocale}; preserve Tamil, Hindi, or English words accurately). If there is no intelligible speech, output an empty string.`;
-    for (const sttModel of ['gemini-3.5-transcribe', 'gemini-3.5-flash-lite'] as const) {
-      try {
-        const resp = await withTimeout(
-          gemini.models.generateContent({
-            model: sttModel,
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType: 'audio/wav',
-                      data: params.wavBuffer.toString('base64'),
-                    },
+    const primaryLocale = resolveCanonicalLanguageCode(params.languageCode);
+    const enabledCodes = Array.from(
+      new Set([
+        primaryLocale,
+        ...(params.supportedLanguages || []).map((c) => resolveCanonicalLanguageCode(c)),
+      ])
+    ).slice(0, 12);
+    const enabledNames = enabledCodes.map((c) => {
+      const entry = getLanguageCatalogEntry(c);
+      return `${entry.name} (${entry.code})`;
+    });
+    const codeMixHint =
+      params.allowCodeMixing !== false
+        ? 'Preserve natural bilingual code-mixing (e.g., regional language mixed with English words) accurately without translating.'
+        : 'Preserve exact spoken words in native script accurately without translating.';
+    const sttInstruction = `Transcribe the spoken caller utterance verbatim in plain text. Expected languages: ${enabledNames.join(', ')}. ${codeMixHint} If there is no intelligible speech, output an empty string.`;
+
+    // gemini-3.5-transcribe requires v1beta; fallback to gemini-4-hydrogen (LOW thinking) if transcribe hits 429/timeout
+    const geminiBeta = getGeminiTtsClient(keys.geminiKey);
+    const geminiDefault = getGeminiClient(keys.geminiKey);
+
+    try {
+      const resp = await withTimeout(
+        geminiBeta.models.generateContent({
+          model: 'gemini-3.5-transcribe',
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: 'audio/wav',
+                    data: params.wavBuffer.toString('base64'),
                   },
-                  {
-                    text: sttInstruction,
+                },
+                {
+                  text: sttInstruction,
+                },
+              ],
+            },
+          ],
+        }),
+        4500,
+        'stt_gemini-3.5-transcribe'
+      );
+      const text = (resp.text || '').trim();
+      return { text, sttUsed: 'gemini_transcribe' };
+    } catch (err) {
+      console.warn('Gemini STT (gemini-3.5-transcribe v1beta) failed:', err instanceof Error ? err.message : err);
+    }
+
+    try {
+      const fallbackResp = await withTimeout(
+        geminiDefault.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: 'audio/wav',
+                    data: params.wavBuffer.toString('base64'),
                   },
-                ],
-              },
-            ],
-          }),
-          sttModel === 'gemini-3.5-transcribe' ? 4000 : 6000,
-          `stt_${sttModel}`
-        );
-        const text = (resp.text || '').trim();
-        return { text, sttUsed: 'gemini_transcribe' };
-      } catch (err) {
-        console.warn(`Gemini STT (${sttModel}) attempt failed:`, err instanceof Error ? err.message : err);
-      }
+                },
+                {
+                  text: sttInstruction,
+                },
+              ],
+            },
+          ],
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        }),
+        6000,
+        'stt_gemini-4-hydrogen'
+      );
+      const text = (fallbackResp.text || '').trim();
+      return { text, sttUsed: 'gemini_transcribe' };
+    } catch (err) {
+      console.warn('Gemini STT fallback (gemini-4-hydrogen) failed:', err instanceof Error ? err.message : err);
     }
     return { text: '', sttUsed: 'gemini_transcribe' };
   }
@@ -1829,11 +1897,113 @@ export async function transcribeAudioTurn(params: {
   return { text: '', sttUsed: params.sttDriver };
 }
 
-function buildVoiceRulesInstruction(params: {
+export function buildGlobalGuardrailBlock(guardrails?: GuardrailsConfig): string[] {
+  const cfg = guardrails || DEFAULT_BEHAVIOR_CONFIG.guardrails;
+  const fallback =
+    cfg.fallbackResponse?.trim() || DEFAULT_BEHAVIOR_CONFIG.guardrails.fallbackResponse;
+
+  const lines = [
+    'Global Truthfulness & Anti-Hallucination Guardrails (MANDATORY):',
+    '- Strictly grounded facts only: Only state numbers, lab/test readings, prices, schedules, clinic/company policies, URLs, phone numbers, or account records explicitly provided in the system prompt, pre-call caller variables, Knowledge Base snippets, or live tool execution outputs.',
+    '- Zero fabrication: Never invent, guess, or extrapolate missing facts or claim a tool call, SMS/WhatsApp send, booking, or escalation occurred unless you invoked the tool in this session and received a success response.',
+    '- Caller transcript fidelity: Repeat or acknowledge caller details accurately; never attribute unstated intent or unverified medical/financial diagnoses to the caller.',
+  ];
+
+  if (cfg.clarifyUnclearSpeech !== false) {
+    lines.push(
+      '- Unclear audio recovery: If the caller utterance is noisy, incomplete, or ambiguous, ask one brief polite clarification question instead of guessing or advancing blindly.'
+    );
+  }
+
+  if (cfg.strictness === 'strict_grounded') {
+    lines.push(
+      `- Strict Grounded Enforcement: If a caller asks for any fact, fee, test value, or commitment outside your verified prompt, knowledge base, or tool results, do NOT speculate — respond concisely with: "${fallback}"`
+    );
+  } else {
+    lines.push(
+      `- Standard Verified Guidance: General orientation consistent with your role is permitted, but never fabricate specific numbers or commitments; if exact facts are unavailable, explain clearly: "${fallback}"`
+    );
+  }
+
+  if (cfg.neverInventNotes?.trim()) {
+    lines.push(`- Domain Never-Fabricate Rule: ${cfg.neverInventNotes.trim()}`);
+  }
+
+  return lines;
+}
+
+export function buildLanguagePolicyRules(
+  languageHint?: string,
+  policy?: LanguagePolicyConfig
+): string[] {
+  if (!policy) {
+    return [
+      languageHint
+        ? `- Primary Language: Respond in ${languageHint} matching the agent persona and opening greeting (unless the caller explicitly asks to switch).`
+        : '- Respond in the exact language specified in the prompt and opening greeting.',
+    ];
+  }
+
+  const primaryEntry = getLanguageCatalogEntry(policy.primaryLanguage);
+  const enabledEntries = Array.from(
+    new Map(
+      [policy.primaryLanguage, ...(policy.supportedLanguages || [])].map((code) => {
+        const e = getLanguageCatalogEntry(code);
+        return [e.code, e] as const;
+      })
+    ).values()
+  );
+  const enabledSummary = enabledEntries.map((e) => `${e.name} (${e.code})`).join(', ');
+
+  if (!policy.dynamicSwitchEnabled) {
+    return [
+      `- Language Lock (Dynamic Switch OFF): Speak ONLY in ${primaryEntry.name} (${primaryEntry.code}). Do NOT switch to another language even if the caller speaks a different language unless the call prompt explicitly mandates bilingual clarification.${
+        policy.allowCodeMixing
+          ? ' Natural English technical terms or common regional code-mixed phrasing may be kept when helpful.'
+          : ' Respond strictly in clean, single-language phrasing without mid-sentence code-mixing.'
+      }`,
+    ];
+  }
+
+  const lines = [
+    `- Primary Opening Language: Open and default to ${primaryEntry.name} (${primaryEntry.code}).`,
+    `- Enabled Languages Allowlist: You may ONLY speak and respond in: [${enabledSummary}]. Never switch to any language outside this enabled list.`,
+  ];
+
+  if (policy.switchTrigger === 'auto_detect') {
+    lines.push(
+      '- Dynamic Language Switch (Auto-Detect Mode): Automatically detect the language the caller is speaking from their audio/transcript and immediately respond in that matching language whenever it is in the enabled languages allowlist.'
+    );
+  } else if (policy.switchTrigger === 'user_request') {
+    lines.push(
+      `- Dynamic Language Switch (Upon Caller Request Mode): Continue responding in ${primaryEntry.name} UNLESS the caller explicitly asks to speak in another language from [${enabledSummary}].`
+    );
+  } else {
+    lines.push(
+      '- Dynamic Language Switch (Auto-Detect & Caller Request Mode): Automatically switch to any enabled language when the caller naturally speaks in that language OR explicitly asks to switch languages.'
+    );
+  }
+
+  if (policy.allowCodeMixing) {
+    lines.push(
+      '- Code-Mixing Permitted: Naturally mirror regional + English bilingual code-mixing (e.g., Tanglish/Hinglish) within the enabled languages so conversations sound human.'
+    );
+  } else {
+    lines.push(
+      '- Pure Single-Language Replies: Keep each response cleanly in the single active language without unnecessary mid-sentence code-mixing.'
+    );
+  }
+
+  return lines;
+}
+
+export function buildVoiceRulesInstruction(params: {
   systemPrompt: string;
   ragSnippets?: string[];
   dictionaryHint?: string;
   languageHint?: string;
+  languagePolicy?: LanguagePolicyConfig;
+  guardrails?: GuardrailsConfig;
   fillerChoices?: string[];
   avoidLeadingFiller?: boolean;
 }): string {
@@ -1845,11 +2015,11 @@ function buildVoiceRulesInstruction(params: {
       : []),
     ...(params.dictionaryHint ? ['', params.dictionaryHint] : []),
     '',
+    ...buildGlobalGuardrailBlock(params.guardrails),
+    '',
     'Voice Call Formatting & Language Rules:',
     `- Follow the system prompt instructions and knowledge base facts strictly.`,
-    ...(params.languageHint
-      ? [`- Primary Language: Respond in ${params.languageHint} matching the agent persona and opening greeting (unless the caller explicitly asks for another language).`]
-      : ['- Respond in the exact language specified in the prompt and opening greeting.']),
+    ...buildLanguagePolicyRules(params.languageHint, params.languagePolicy),
     ...(cleanFillers.length > 0 && !params.avoidLeadingFiller
       ? [
           `- Conversational Fillers: Naturally weave 1 short filler word or phrase from [${cleanFillers.join(', ')}] when starting a thoughtful reply or bridging a pause, so the speech feels warm and human. Keep fillers brief and never repeat the exact same filler twice in a row.`,
@@ -1874,6 +2044,8 @@ export async function generateAgentReplyTurn(params: {
   ragSnippets?: string[];
   dictionaryHint?: string;
   languageHint?: string;
+  languagePolicy?: LanguagePolicyConfig;
+  guardrails?: GuardrailsConfig;
   fillerChoices?: string[];
   avoidLeadingFiller?: boolean;
   toolDeclarations?: FunctionDeclaration[];
@@ -1886,6 +2058,8 @@ export async function generateAgentReplyTurn(params: {
     ragSnippets: params.ragSnippets,
     dictionaryHint: params.dictionaryHint,
     languageHint: params.languageHint,
+    languagePolicy: params.languagePolicy,
+    guardrails: params.guardrails,
     fillerChoices: params.fillerChoices,
     avoidLeadingFiller: params.avoidLeadingFiller,
   });
@@ -2039,12 +2213,14 @@ export async function generateAgentReplyTurn(params: {
       'gemini-3.5-flash-lite': 'gemini_35_flash_lite',
     };
 
-    const candidates: string[] =
+    const rawCandidates: string[] =
       params.llmDriver === 'gemini_35_flash_lite'
         ? ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']
         : params.llmDriver === 'gemini_4_neon'
         ? ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite']
         : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+    const nonCooled = rawCandidates.filter((m) => !isLlmModelInCooldown(m));
+    const candidates = nonCooled.length > 0 ? nonCooled : rawCandidates;
 
     // Gemini 4 Hydrogen & Neon do not accept ThinkingLevel.MINIMAL; clamp 'minimal' -> LOW
     const depth =
@@ -2118,6 +2294,7 @@ export async function generateAgentReplyTurn(params: {
           };
         }
       } catch (err) {
+        noteLlmModelError(modelName, err);
         const msg = err instanceof Error ? err.message : String(err);
         lastProviderError = `${modelName}: ${msg}`;
         console.warn(`Gemini LLM (${modelName}) failed:`, msg);
@@ -2183,6 +2360,8 @@ export async function generateAgentReplyStream(params: {
   ragSnippets?: string[];
   dictionaryHint?: string;
   languageHint?: string;
+  languagePolicy?: LanguagePolicyConfig;
+  guardrails?: GuardrailsConfig;
   fillerChoices?: string[];
   avoidLeadingFiller?: boolean;
   toolDeclarations?: FunctionDeclaration[];
@@ -2205,6 +2384,8 @@ export async function generateAgentReplyStream(params: {
       ragSnippets: params.ragSnippets,
       dictionaryHint: params.dictionaryHint,
       languageHint: params.languageHint,
+      languagePolicy: params.languagePolicy,
+      guardrails: params.guardrails,
       fillerChoices: params.fillerChoices,
       avoidLeadingFiller: params.avoidLeadingFiller,
     });
@@ -2220,12 +2401,14 @@ export async function generateAgentReplyStream(params: {
       'gemini-3.5-flash-lite': 'gemini_35_flash_lite',
     };
 
-    const candidates: string[] =
+    const rawCandidates: string[] =
       params.llmDriver === 'gemini_35_flash_lite' || params.thinkingDepth === 'minimal'
         ? ['gemini-3.5-flash-lite', 'gemini-4-hydrogen']
         : params.llmDriver === 'gemini_4_neon'
         ? ['gemini-4-neon', 'gemini-4-hydrogen', 'gemini-3.5-flash-lite']
         : ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'];
+    const nonCooled = rawCandidates.filter((m) => !isLlmModelInCooldown(m));
+    const candidates = nonCooled.length > 0 ? nonCooled : rawCandidates;
 
     const depth =
       params.thinkingDepth === 'medium'
@@ -2342,6 +2525,7 @@ export async function generateAgentReplyStream(params: {
           };
         }
       } catch (err) {
+        noteLlmModelError(modelName, err);
         lastErr = `${modelName}: ${err instanceof Error ? err.message : String(err)}`;
         console.warn(`Gemini LLM stream (${modelName}) failed:`, lastErr);
       }

@@ -1,20 +1,29 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   Braces,
+  Check,
   Clock,
   FileText,
   GitCompare,
+  Globe,
   History,
   Plus,
   RotateCcw,
+  Search,
+  ShieldCheck,
   TableProperties,
   Trash2,
 } from 'lucide-react';
 import {
+  LANGUAGE_CATALOG,
   PROMPT_VARIABLE_TOKENS,
   computePromptMetrics,
+  formatAgentLanguageSummary,
+  getLanguageCatalogEntry,
   type CallDynamicsConfig,
   type ExtractionFieldDef,
+  type LanguagePolicyConfig,
+  type LanguageSwitchTrigger,
 } from '../../../shared/agent-studio.ts';
 import { formatDateDdMmmYyyy } from '../../../shared/formatters.ts';
 import { computePromptLineDiff } from '../../../shared/prompt-diff.ts';
@@ -47,6 +56,7 @@ export const PromptStepPanel: React.FC<PromptStepPanelProps> = ({
   const [subTab, setSubTab] = useState<'prompt' | 'dynamics' | 'extraction'>('prompt');
   const [showVariableMenu, setShowVariableMenu] = useState(false);
   const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
+  const [languageSearch, setLanguageSearch] = useState('');
   const [diffVersions, setDiffVersions] = useState<{ from: number; to: number } | null>(() => {
     if (versions.length >= 2) return { from: versions[1].version, to: versions[0].version };
     if (versions.length === 1) return { from: versions[0].version, to: versions[0].version };
@@ -55,6 +65,45 @@ export const PromptStepPanel: React.FC<PromptStepPanelProps> = ({
 
   const promptTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const metrics = useMemo(() => computePromptMetrics(draft.promptText), [draft.promptText]);
+
+  const languagePolicy = draft.behaviorConfig.languagePolicy;
+  const updateLanguagePolicy = (updater: (prev: LanguagePolicyConfig) => LanguagePolicyConfig) => {
+    onChange((prev) => {
+      const nextPolicy = updater(prev.behaviorConfig.languagePolicy);
+      const uniqueSupported = Array.from(
+        new Set([nextPolicy.primaryLanguage, ...(nextPolicy.supportedLanguages || [])])
+      );
+      const normalizedPolicy: LanguagePolicyConfig = {
+        ...nextPolicy,
+        supportedLanguages: uniqueSupported,
+      };
+      return {
+        ...prev,
+        languageCode: normalizedPolicy.primaryLanguage,
+        language: formatAgentLanguageSummary(normalizedPolicy),
+        behaviorConfig: {
+          ...prev.behaviorConfig,
+          languagePolicy: normalizedPolicy,
+        },
+      };
+    });
+  };
+
+  const filteredCatalog = useMemo(() => {
+    const q = languageSearch.trim().toLowerCase();
+    const list = q
+      ? LANGUAGE_CATALOG.filter(
+          (item) =>
+            item.name.toLowerCase().includes(q) ||
+            item.nativeName.toLowerCase().includes(q) ||
+            item.code.toLowerCase().includes(q)
+        )
+      : LANGUAGE_CATALOG;
+    return {
+      indian: list.filter((item) => item.region === 'indian'),
+      foreign: list.filter((item) => item.region === 'foreign'),
+    };
+  }, [languageSearch]);
 
   const insertVariableAtCursor = (token: string) => {
     const el = promptTextareaRef.current;
@@ -154,6 +203,256 @@ export const PromptStepPanel: React.FC<PromptStepPanelProps> = ({
       {/* Sub-Tab 1: Prompt & Greeting */}
       {subTab === 'prompt' && (
         <div className="space-y-4">
+          {/* Voice Languages & Dynamic Switching */}
+          <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="flex items-start gap-2.5">
+                <Globe className="h-4 w-4 mt-0.5 text-[var(--brand-primary)] shrink-0" />
+                <div>
+                  <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                    Voice Languages &amp; Dynamic Switching
+                  </h3>
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    Select all Indian and foreign languages this voice agent can speak, and set whether it switches dynamically.
+                  </p>
+                </div>
+              </div>
+              <div className="text-[11px] font-mono tabular-nums text-[var(--text-secondary)]">
+                {languagePolicy.supportedLanguages.length} selected
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+              <div>
+                <label className="block text-[11px] font-semibold text-[var(--text-primary)] mb-1">
+                  Primary Opening Language
+                </label>
+                <select
+                  disabled={!canEditStudio}
+                  value={languagePolicy.primaryLanguage}
+                  onChange={(e) => {
+                    const nextPrimary = e.target.value;
+                    updateLanguagePolicy((p) => ({
+                      ...p,
+                      primaryLanguage: nextPrimary,
+                      supportedLanguages: Array.from(new Set([nextPrimary, ...p.supportedLanguages])),
+                    }));
+                  }}
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                >
+                  {languagePolicy.supportedLanguages.map((code) => {
+                    const entry = getLanguageCatalogEntry(code);
+                    return (
+                      <option key={entry.code} value={entry.code}>
+                        {entry.name} ({entry.code})
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              <div>
+                <div className="text-[11px] font-semibold text-[var(--text-primary)] mb-1">
+                  Dynamic Language Switch
+                </div>
+                <div className="flex items-center justify-between gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5">
+                  <span className="text-xs text-[var(--text-secondary)] truncate">
+                    {languagePolicy.dynamicSwitchEnabled ? 'Enabled across selected' : 'Locked to primary'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={!canEditStudio}
+                    onClick={() =>
+                      updateLanguagePolicy((p) => ({
+                        ...p,
+                        dynamicSwitchEnabled: !p.dynamicSwitchEnabled,
+                      }))
+                    }
+                    className={`rounded px-2 py-0.5 text-[11px] font-semibold transition-colors ${
+                      languagePolicy.dynamicSwitchEnabled
+                        ? 'text-white'
+                        : 'border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
+                    }`}
+                    style={
+                      languagePolicy.dynamicSwitchEnabled
+                        ? { backgroundColor: 'var(--brand-primary)' }
+                        : undefined
+                    }
+                  >
+                    {languagePolicy.dynamicSwitchEnabled ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-[var(--text-primary)] mb-1">
+                  Switch Trigger Mode
+                </label>
+                {languagePolicy.dynamicSwitchEnabled ? (
+                  <select
+                    disabled={!canEditStudio}
+                    value={languagePolicy.switchTrigger}
+                    onChange={(e) =>
+                      updateLanguagePolicy((p) => ({
+                        ...p,
+                        switchTrigger: e.target.value as LanguageSwitchTrigger,
+                      }))
+                    }
+                    className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                  >
+                    <option value="both">Auto-detect &amp; Caller Request</option>
+                    <option value="auto_detect">Auto-detect Speech Only</option>
+                    <option value="user_request">Upon Caller Request Only</option>
+                  </select>
+                ) : (
+                  <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)]">
+                    Single-language mode active
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-3">
+              <label className="inline-flex items-center gap-2 text-xs text-[var(--text-primary)]">
+                <input
+                  type="checkbox"
+                  disabled={!canEditStudio}
+                  checked={languagePolicy.allowCodeMixing}
+                  onChange={(e) =>
+                    updateLanguagePolicy((p) => ({
+                      ...p,
+                      allowCodeMixing: e.target.checked,
+                    }))
+                  }
+                />
+                <span>Allow natural code-mixing (e.g., Tanglish / Hinglish) within selected languages</span>
+              </label>
+
+              <div className="relative w-full sm:w-64">
+                <Search className="h-3.5 w-3.5 text-[var(--text-secondary)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  value={languageSearch}
+                  onChange={(e) => setLanguageSearch(e.target.value)}
+                  placeholder="Search Indian or foreign languages..."
+                  className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] pl-8 pr-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-3">
+              {filteredCatalog.indian.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                    Indian Languages ({filteredCatalog.indian.length})
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-5">
+                    {filteredCatalog.indian.map((entry) => {
+                      const isPrimary = languagePolicy.primaryLanguage === entry.code;
+                      const isSelected = languagePolicy.supportedLanguages.includes(entry.code);
+                      return (
+                        <button
+                          key={entry.code}
+                          type="button"
+                          disabled={!canEditStudio || isPrimary}
+                          title={
+                            isPrimary
+                              ? 'Primary language remains enabled — change Primary Opening Language above to remove.'
+                              : `Toggle ${entry.name}`
+                          }
+                          onClick={() =>
+                            updateLanguagePolicy((p) => {
+                              const exists = p.supportedLanguages.includes(entry.code);
+                              if (exists && entry.code === p.primaryLanguage) return p;
+                              return {
+                                ...p,
+                                supportedLanguages: exists
+                                  ? p.supportedLanguages.filter((c) => c !== entry.code)
+                                  : [...p.supportedLanguages, entry.code],
+                              };
+                            })
+                          }
+                          className={`flex items-center justify-between gap-1.5 rounded-md border px-2.5 py-1.5 text-left text-xs transition-colors ${
+                            isSelected
+                              ? 'border-[var(--brand-primary)] bg-[var(--brand-primary)]/10 text-[var(--brand-primary)] font-medium'
+                              : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]'
+                          }`}
+                        >
+                          <div className="min-w-0 truncate">
+                            <div className="truncate">{entry.name}</div>
+                            <div className="text-[10px] text-[var(--text-secondary)] truncate">
+                              {entry.nativeName} · <span className="font-mono">{entry.code}</span>
+                              {isPrimary ? ' · Primary' : ''}
+                            </div>
+                          </div>
+                          {isSelected && <Check className="h-3 w-3 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {filteredCatalog.foreign.length > 0 && (
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+                    Foreign &amp; Global Languages ({filteredCatalog.foreign.length})
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-5">
+                    {filteredCatalog.foreign.map((entry) => {
+                      const isPrimary = languagePolicy.primaryLanguage === entry.code;
+                      const isSelected = languagePolicy.supportedLanguages.includes(entry.code);
+                      return (
+                        <button
+                          key={entry.code}
+                          type="button"
+                          disabled={!canEditStudio || isPrimary}
+                          title={
+                            isPrimary
+                              ? 'Primary language remains enabled — change Primary Opening Language above to remove.'
+                              : `Toggle ${entry.name}`
+                          }
+                          onClick={() =>
+                            updateLanguagePolicy((p) => {
+                              const exists = p.supportedLanguages.includes(entry.code);
+                              if (exists && entry.code === p.primaryLanguage) return p;
+                              return {
+                                ...p,
+                                supportedLanguages: exists
+                                  ? p.supportedLanguages.filter((c) => c !== entry.code)
+                                  : [...p.supportedLanguages, entry.code],
+                              };
+                            })
+                          }
+                          className={`flex items-center justify-between gap-1.5 rounded-md border px-2.5 py-1.5 text-left text-xs transition-colors ${
+                            isSelected
+                              ? 'border-[var(--brand-primary)] bg-[var(--brand-primary)]/10 text-[var(--brand-primary)] font-medium'
+                              : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]'
+                          }`}
+                        >
+                          <div className="min-w-0 truncate">
+                            <div className="truncate">{entry.name}</div>
+                            <div className="text-[10px] text-[var(--text-secondary)] truncate">
+                              {entry.nativeName} · <span className="font-mono">{entry.code}</span>
+                              {isPrimary ? ' · Primary' : ''}
+                            </div>
+                          </div>
+                          {isSelected && <Check className="h-3 w-3 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2 border-t border-[var(--border-subtle)] pt-2.5 text-[11px] text-[var(--text-secondary)]">
+              <ShieldCheck className="h-3.5 w-3.5 text-[var(--brand-primary)] shrink-0" />
+              <span>
+                Global anti-hallucination guardrails are enforced across every voice agent; adjust per-agent strictness in Behavior &rarr; Safety &amp; Guardrails.
+              </span>
+            </div>
+          </div>
+
           <div>
             <label className="block text-xs font-semibold text-[var(--text-primary)] mb-1.5">
               Opening message

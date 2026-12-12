@@ -44,6 +44,8 @@ import {
 import {
   ActionsConfig,
   AgentStudioPayload,
+  getRecommendedFillersForLanguage,
+  inferPrimaryLanguageCode,
   KnowledgeFileSummary,
   normalizeActionsConfig,
   normalizeBehaviorConfig,
@@ -174,6 +176,8 @@ import {
 } from '../middleware/auth.ts';
 import {
   buildAdminDriverCatalog,
+  buildGlobalGuardrailBlock,
+  buildLanguagePolicyRules,
   estimateVoiceStackPerformance,
   generateAgentReplyTurn,
   getVoicesForTtsDriver,
@@ -1105,7 +1109,7 @@ function serializeAgentStudioPayload(
     enableRag: Boolean(a.enableRag),
     callDynamics: normalizeCallDynamics(a.callDynamicsJson),
     postCallExtraction: options.canViewPrompts ? normalizePostCallExtraction(a.postCallExtractionJson) : [],
-    behaviorConfig: normalizeBehaviorConfig(a.behaviorConfigJson),
+    behaviorConfig: normalizeBehaviorConfig(a.behaviorConfigJson, a.language),
     dictionary: options.canViewPrompts ? normalizeDictionary(a.dictionaryJson) : [],
     actionsConfig: options.canViewPrompts
       ? normalizeActionsConfig(a.actionsConfigJson)
@@ -1276,8 +1280,8 @@ apiRouter.patch('/agents/:id', requireAuth, async (req: AuthedRequest, res) => {
       : normalizePostCallExtraction(agent.postCallExtractionJson);
   const nextBehavior =
     parsed.data.behaviorConfig !== undefined
-      ? normalizeBehaviorConfig(parsed.data.behaviorConfig)
-      : normalizeBehaviorConfig(agent.behaviorConfigJson);
+      ? normalizeBehaviorConfig(parsed.data.behaviorConfig, nextLanguage)
+      : normalizeBehaviorConfig(agent.behaviorConfigJson, nextLanguage);
   const nextDictionary =
     parsed.data.dictionary !== undefined
       ? normalizeDictionary(parsed.data.dictionary)
@@ -1591,7 +1595,10 @@ apiRouter.post('/agents/:id/web-test-call', requireAuth, async (req: AuthedReque
     const hydratedFirstMsg = hydratePromptVariables(agent.firstMessage, preCall.variables);
     const dictionary = normalizeDictionary(agent.dictionaryJson);
     const dictHint = buildDictionaryPromptHint(dictionary);
-    const behaviorCfg = normalizeBehaviorConfig(agent.behaviorConfigJson);
+    const behaviorCfg = normalizeBehaviorConfig(agent.behaviorConfigJson, agent.language);
+    const primaryLangCode =
+      behaviorCfg.languagePolicy.primaryLanguage ||
+      inferPrimaryLanguageCode(agent.language, behaviorCfg.languagePolicy);
     const ragHits = agent.enableRag
       ? await retrieveAgentRagContext({
           agentId: agent.id,
@@ -1605,7 +1612,7 @@ apiRouter.post('/agents/:id/web-test-call', requireAuth, async (req: AuthedReque
     const fillerChoices = behaviorCfg.advanceSettings.fillerWords
       ? behaviorCfg.advanceSettings.fillerChoices.length > 0
         ? behaviorCfg.advanceSettings.fillerChoices
-        : undefined
+        : getRecommendedFillersForLanguage(primaryLangCode)
       : undefined;
     const invokedTools: string[] = [];
 
@@ -1631,6 +1638,8 @@ apiRouter.post('/agents/:id/web-test-call', requireAuth, async (req: AuthedReque
         ragSnippets,
         dictionaryHint: dictHint,
         languageHint: agent.language,
+        languagePolicy: behaviorCfg.languagePolicy,
+        guardrails: behaviorCfg.guardrails,
         fillerChoices,
         toolDeclarations,
         thinkingDepth: behaviorCfg.advanceSettings.thinkingDepth,
@@ -1650,7 +1659,7 @@ apiRouter.post('/agents/:id/web-test-call', requireAuth, async (req: AuthedReque
       const speech = await synthesizeAgentSpeech({
         ttsDriver: profile.ttsDriver,
         voiceName: profile.voiceName,
-        languageCode: profile.languageCode,
+        languageCode: primaryLangCode || profile.languageCode,
         text: spokenText,
         credentials,
       });
@@ -1662,6 +1671,10 @@ apiRouter.post('/agents/:id/web-test-call', requireAuth, async (req: AuthedReque
         hydratedPrompt,
         ...(ragSnippets.length > 0 ? ['', 'Knowledge Grounding:', ...ragSnippets] : []),
         ...(dictHint ? ['', dictHint] : []),
+        '',
+        ...buildGlobalGuardrailBlock(behaviorCfg.guardrails),
+        '',
+        ...buildLanguagePolicyRules(agent.language, behaviorCfg.languagePolicy),
       ].join('\n');
       const result = await adapter.startWebCall(
         {
@@ -7881,7 +7894,7 @@ apiRouter.post('/admin/agents', requireAuth, requireAdminAccess('manage_tenants'
   const cleanVoiceLabel = sanitizeWhiteLabelVoiceLabel(parsed.data.voiceLabel, normalizedProfile.voiceName);
   const normalizedDynamics = normalizeCallDynamics(parsed.data.callDynamics);
   const normalizedExtraction = normalizePostCallExtraction(parsed.data.postCallExtraction);
-  const normalizedBehavior = normalizeBehaviorConfig(parsed.data.behaviorConfig);
+  const normalizedBehavior = normalizeBehaviorConfig(parsed.data.behaviorConfig, parsed.data.language);
   const normalizedDict = normalizeDictionary(parsed.data.dictionary);
 
   const [createdAgent] = await db
@@ -8028,8 +8041,8 @@ apiRouter.patch('/admin/agents/:id', requireAuth, requireAdminAccess('manage_ten
       : normalizePostCallExtraction(agent.postCallExtractionJson);
   const nextBehavior =
     parsed.data.behaviorConfig !== undefined
-      ? normalizeBehaviorConfig(parsed.data.behaviorConfig)
-      : normalizeBehaviorConfig(agent.behaviorConfigJson);
+      ? normalizeBehaviorConfig(parsed.data.behaviorConfig, nextLanguage)
+      : normalizeBehaviorConfig(agent.behaviorConfigJson, nextLanguage);
   const nextDict =
     parsed.data.dictionary !== undefined
       ? normalizeDictionary(parsed.data.dictionary)

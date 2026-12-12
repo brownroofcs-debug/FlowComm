@@ -20,7 +20,10 @@ import {
 } from 'lucide-react';
 import {
   CALL_TYPE_OPTIONS,
+  LANGUAGE_CATALOG,
   SPECIALIZATION_OPTIONS,
+  formatAgentLanguageSummary,
+  inferPrimaryLanguageCode,
   type AgentStudioPayload,
   type CallType,
   type KnowledgeFileSummary,
@@ -649,22 +652,50 @@ export const AgentStudio: React.FC<AgentStudioProps> = ({
                       <label className="block text-xs font-semibold text-[var(--text-primary)] mb-1.5">
                         Primary Language
                       </label>
-                      <input
+                      <select
                         disabled={!canEditStudio}
-                        value={draft.language}
-                        onChange={(e) =>
-                          onDraftChange((prev) => ({ ...prev, language: e.target.value }))
-                        }
-                        list="studio-language-options"
-                        className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)]"
-                      />
-                      <datalist id="studio-language-options">
-                        {(catalog?.languages || ['en-IN / hi-IN', 'en-IN', 'hi-IN', 'ta-IN', 'en-US']).map(
-                          (lang) => (
-                            <option key={lang} value={lang} />
-                          )
+                        value={inferPrimaryLanguageCode(
+                          draft.language,
+                          draft.behaviorConfig.languagePolicy
                         )}
-                      </datalist>
+                        onChange={(e) => {
+                          const nextCode = e.target.value;
+                          onDraftChange((prev) => {
+                            const nextPolicy = {
+                              ...prev.behaviorConfig.languagePolicy,
+                              primaryLanguage: nextCode,
+                              supportedLanguages: Array.from(
+                                new Set([nextCode, ...prev.behaviorConfig.languagePolicy.supportedLanguages])
+                              ),
+                            };
+                            return {
+                              ...prev,
+                              languageCode: nextCode,
+                              language: formatAgentLanguageSummary(nextPolicy),
+                              behaviorConfig: {
+                                ...prev.behaviorConfig,
+                                languagePolicy: nextPolicy,
+                              },
+                            };
+                          });
+                        }}
+                        className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)]"
+                      >
+                        <optgroup label="Indian Languages">
+                          {LANGUAGE_CATALOG.filter((l) => l.region === 'indian').map((lang) => (
+                            <option key={lang.code} value={lang.code}>
+                              {lang.name} ({lang.code})
+                            </option>
+                          ))}
+                        </optgroup>
+                        <optgroup label="Foreign &amp; Global Languages">
+                          {LANGUAGE_CATALOG.filter((l) => l.region === 'foreign').map((lang) => (
+                            <option key={lang.code} value={lang.code}>
+                              {lang.name} ({lang.code})
+                            </option>
+                          ))}
+                        </optgroup>
+                      </select>
                     </div>
 
                     <div>

@@ -412,15 +412,23 @@ export async function retrieveAgentRagContext(params: {
     (f.chunksJson || []).some((c) => Array.isArray(c.embedding) && c.embedding.length > 0)
   );
   if (hasAnyEmbeddings && process.env.GEMINI_API_KEY && params.queryText.trim()) {
+    let embTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const embResp = await ai.models.embedContent({
-        model: 'gemini-embedding-2',
-        contents: params.queryText.trim().slice(0, 1000),
-      });
-      const vals = embResp.embeddings?.[0]?.values;
+      const embResp = await Promise.race([
+        ai.models.embedContent({
+          model: 'gemini-embedding-2',
+          contents: params.queryText.trim().slice(0, 1000),
+        }),
+        new Promise<null>((resolve) => {
+          embTimer = setTimeout(() => resolve(null), 900);
+        }),
+      ]);
+      const vals = embResp?.embeddings?.[0]?.values;
       if (Array.isArray(vals) && vals.length > 0) queryEmbedding = vals;
     } catch {
       // Ignore and use lexical score
+    } finally {
+      if (embTimer) clearTimeout(embTimer);
     }
   }
 

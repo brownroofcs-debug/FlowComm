@@ -7,14 +7,17 @@ import {
   PhoneForwarded,
   Play,
   RefreshCw,
+  ShieldCheck,
   Sliders,
   Volume2,
   Waves,
 } from 'lucide-react';
 import {
   type BehaviorConfig,
+  DEFAULT_BEHAVIOR_CONFIG,
   FILLER_PRESET_GROUPS,
   getRecommendedFillersForLanguage,
+  type GuardrailStrictness,
 } from '../../../shared/agent-studio.ts';
 import type {
   AgentStudioDraft,
@@ -34,6 +37,7 @@ export type BehaviorSubTab =
   | 'voice'
   | 'transfer'
   | 'noise_cancellation'
+  | 'guardrails'
   | 'advance';
 
 interface BehaviorStepPanelProps {
@@ -89,6 +93,7 @@ export const BehaviorStepPanel: React.FC<BehaviorStepPanelProps> = ({
       : []),
     { id: 'transfer', label: 'Transfer', icon: PhoneForwarded },
     { id: 'noise_cancellation', label: 'Noise Cancellation', icon: Waves },
+    { id: 'guardrails', label: 'Safety & Guardrails', icon: ShieldCheck },
     { id: 'advance', label: 'Advance Settings', icon: Sliders },
   ];
 
@@ -1033,6 +1038,155 @@ export const BehaviorStepPanel: React.FC<BehaviorStepPanelProps> = ({
                 </div>
               );
             })()}
+          </div>
+        </div>
+      )}
+
+      {/* Safety & Anti-Hallucination Guardrails */}
+      {activeSubTab === 'guardrails' && (
+        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-5">
+          <div>
+            <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+              Anti-Hallucination &amp; Grounding Guardrails
+            </h3>
+            <p className="text-xs text-[var(--text-secondary)]">
+              Platform-wide truthfulness rules protect every voice agent automatically. Tune strictness and fallback wording for this agent below.
+            </p>
+          </div>
+
+          <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 space-y-2">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text-primary)]">
+              <ShieldCheck className="h-4 w-4 text-[var(--brand-primary)] shrink-0" />
+              <span>Mandatory Global Baseline (Always Enforced)</span>
+            </div>
+            <ul className="space-y-1 text-xs text-[var(--text-secondary)] pl-6 list-disc">
+              <li>
+                Only state numbers, test readings, fees, schedules, or policies explicitly present in the prompt, caller variables, Knowledge Base, or verified tool responses.
+              </li>
+              <li>
+                Never fabricate outcomes or confirm bookings, SMS/WhatsApp dispatches, or escalations unless a live tool call succeeded in the current session.
+              </li>
+              <li>
+                Preserve caller transcript fidelity and never invent unstated intent or medical/financial claims.
+              </li>
+            </ul>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-[var(--text-primary)] mb-2">
+              Per-Agent Grounding Strictness
+            </label>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {(
+                [
+                  {
+                    value: 'strict_grounded',
+                    title: 'Strict Grounded Only (Recommended)',
+                    desc: 'Refuses speculation outside prompt, Knowledge Base, and tool results using your verified fallback response.',
+                  },
+                  {
+                    value: 'standard_verified',
+                    title: 'Standard Verified',
+                    desc: 'Allows general conversational orientation consistent with your role while still blocking fabricated numbers or commitments.',
+                  },
+                ] as Array<{ value: GuardrailStrictness; title: string; desc: string }>
+              ).map((opt) => {
+                const active = draft.behaviorConfig.guardrails.strictness === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    disabled={!canEditStudio}
+                    onClick={() =>
+                      updateBehavior((b) => ({
+                        ...b,
+                        guardrails: {
+                          ...b.guardrails,
+                          strictness: opt.value,
+                        },
+                      }))
+                    }
+                    className={`rounded-md border p-3 text-left transition-colors ${
+                      active
+                        ? 'border-[var(--brand-primary)] bg-[var(--brand-primary)]/10'
+                        : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-subtle)]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[var(--text-primary)]">
+                        {opt.title}
+                      </span>
+                      {active && <Check className="h-3.5 w-3.5 text-[var(--brand-primary)] shrink-0" />}
+                    </div>
+                    <p className="mt-1 text-[11px] leading-relaxed text-[var(--text-secondary)]">
+                      {opt.desc}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <label className="flex items-center gap-2 text-xs font-medium text-[var(--text-primary)]">
+            <input
+              type="checkbox"
+              disabled={!canEditStudio}
+              checked={draft.behaviorConfig.guardrails.clarifyUnclearSpeech}
+              onChange={(e) =>
+                updateBehavior((b) => ({
+                  ...b,
+                  guardrails: {
+                    ...b.guardrails,
+                    clarifyUnclearSpeech: e.target.checked,
+                  },
+                }))
+              }
+            />
+            <span>Ask a brief polite clarification if caller audio is noisy or unclear instead of guessing</span>
+          </label>
+
+          <div>
+            <label className="block text-xs font-semibold text-[var(--text-primary)] mb-1.5">
+              Out-of-Scope Fallback Response
+            </label>
+            <textarea
+              rows={2}
+              disabled={!canEditStudio}
+              value={draft.behaviorConfig.guardrails.fallbackResponse}
+              onChange={(e) =>
+                updateBehavior((b) => ({
+                  ...b,
+                  guardrails: {
+                    ...b.guardrails,
+                    fallbackResponse: e.target.value,
+                  },
+                }))
+              }
+              placeholder={DEFAULT_BEHAVIOR_CONFIG.guardrails.fallbackResponse}
+              className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)]"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-[var(--text-primary)] mb-1.5">
+              Custom Never-Fabricate Domain Rules (Optional)
+            </label>
+            <textarea
+              rows={3}
+              disabled={!canEditStudio}
+              value={draft.behaviorConfig.guardrails.neverInventNotes}
+              onChange={(e) =>
+                updateBehavior((b) => ({
+                  ...b,
+                  guardrails: {
+                    ...b.guardrails,
+                    neverInventNotes: e.target.value,
+                  },
+                }))
+              }
+              placeholder="e.g. Never quote doctor slot timings, fee waivers, or test numbers unless returned by the live lookup tool."
+              className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-primary)]"
+            />
           </div>
         </div>
       )}

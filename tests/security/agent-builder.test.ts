@@ -17,11 +17,13 @@ import { createApiApp } from '../../src/server/app.ts';
 import { ensurePlatformSeeded } from '../../src/server/lib/bootstrap.ts';
 import { generateOpaqueToken, hashOpaqueToken } from '../../src/server/lib/crypto.ts';
 import {
+  buildVoiceRulesInstruction,
   extractWavPcmInfo,
   pcm16ToWavBuffer,
   splitCompletedSpokenSentences,
 } from '../../src/server/lib/voice-catalog.ts';
 import {
+  LANGUAGE_CATALOG,
   getRecommendedFillersForLanguage,
   normalizeBehaviorConfig,
 } from '../../src/shared/agent-studio.ts';
@@ -741,5 +743,109 @@ describe('Admin-Only Multi-Engine Agent Builder & Voice Catalog', () => {
     assert.equal(split.sentences[0], 'நன்றி, கார்த்திக் அவர்களே.');
     assert.equal(split.sentences[1], 'உங்கள் blood sugar அளவு சற்று அதிகமாக இருந்தது!');
     assert.equal(split.remainder, 'இப்போ doctor பார்க்கலாமா');
+  });
+
+  it('supports Indian & foreign language catalogs, dynamic switch modes, and mandatory global anti-hallucination guardrails', async () => {
+    const indianCodes = new Set(LANGUAGE_CATALOG.filter((l) => l.region === 'indian').map((l) => l.code));
+    const foreignCodes = new Set(LANGUAGE_CATALOG.filter((l) => l.region === 'foreign').map((l) => l.code));
+    assert.ok(indianCodes.has('ta-IN') && indianCodes.has('hi-IN') && indianCodes.has('te-IN') && indianCodes.has('ml-IN'));
+    assert.ok(foreignCodes.has('en-US') && foreignCodes.has('fr-FR') && foreignCodes.has('es-ES') && foreignCodes.has('ja-JP'));
+
+    const tamilSeeded = normalizeBehaviorConfig({}, 'Tamil');
+    assert.equal(tamilSeeded.languagePolicy.primaryLanguage, 'ta-IN');
+    assert.ok(tamilSeeded.languagePolicy.supportedLanguages.includes('ta-IN'));
+    assert.equal(tamilSeeded.guardrails.strictness, 'strict_grounded');
+
+    const lockedCfg = normalizeBehaviorConfig({
+      languagePolicy: {
+        primaryLanguage: 'ta-IN',
+        supportedLanguages: ['ta-IN', 'en-IN'],
+        dynamicSwitchEnabled: false,
+        switchTrigger: 'user_request',
+        allowCodeMixing: true,
+      },
+      guardrails: {
+        strictness: 'strict_grounded',
+        clarifyUnclearSpeech: true,
+        fallbackResponse: 'Please check with Kauvery Hospital front desk for exact fee details.',
+        neverInventNotes: 'Never quote doctor consultation fees unless returned by a tool.',
+      },
+    });
+    const lockedRules = buildVoiceRulesInstruction({
+      systemPrompt: 'Help Kauvery Hospital patients book checkups.',
+      languagePolicy: lockedCfg.languagePolicy,
+      guardrails: lockedCfg.guardrails,
+    });
+    assert.match(lockedRules, /Global Truthfulness & Anti-Hallucination Guardrails \(MANDATORY\)/);
+    assert.match(lockedRules, /Language Lock \(Dynamic Switch OFF\): Speak ONLY in Tamil \(ta-IN\)/);
+    assert.match(lockedRules, /Never quote doctor consultation fees unless returned by a tool/);
+    assert.match(lockedRules, /Kauvery Hospital front desk/);
+
+    const requestRules = buildVoiceRulesInstruction({
+      systemPrompt: 'Help callers in Tamil or Hindi.',
+      languagePolicy: {
+        primaryLanguage: 'ta-IN',
+        supportedLanguages: ['ta-IN', 'hi-IN', 'fr-FR'],
+        dynamicSwitchEnabled: true,
+        switchTrigger: 'user_request',
+        allowCodeMixing: false,
+      },
+    });
+    assert.match(requestRules, /Upon Caller Request Mode/);
+    assert.match(requestRules, /French \(fr-FR\)/);
+    assert.match(requestRules, /Pure Single-Language Replies/);
+
+    const autoRules = buildVoiceRulesInstruction({
+      systemPrompt: 'Help callers automatically.',
+      languagePolicy: {
+        primaryLanguage: 'en-IN',
+        supportedLanguages: ['en-IN', 'ta-IN', 'es-ES'],
+        dynamicSwitchEnabled: true,
+        switchTrigger: 'auto_detect',
+        allowCodeMixing: true,
+      },
+    });
+    assert.match(autoRules, /Auto-Detect Mode/);
+    assert.match(autoRules, /Code-Mixing Permitted/);
+
+    const patchRes = await reqJson(`/api/agents/${seedAgentId}`, {
+      method: 'PATCH',
+      token: tenantAdminToken,
+      body: {
+        language: 'ta-IN / en-IN',
+        behaviorConfig: {
+          languagePolicy: {
+            primaryLanguage: 'ta-IN',
+            supportedLanguages: ['ta-IN', 'en-IN', 'fr-FR'],
+            dynamicSwitchEnabled: true,
+            switchTrigger: 'user_request',
+            allowCodeMixing: true,
+          },
+          guardrails: {
+            strictness: 'strict_grounded',
+            clarifyUnclearSpeech: true,
+            fallbackResponse: 'I do not have that verified detail on file right now.',
+            neverInventNotes: 'Do not fabricate blood test readings or dates.',
+          },
+        },
+      },
+    });
+    assert.equal(patchRes.status, 200);
+    const savedAgent = patchRes.data.agent as {
+      language: string;
+      behaviorConfig: ReturnType<typeof normalizeBehaviorConfig>;
+    };
+    assert.equal(savedAgent.behaviorConfig.languagePolicy.primaryLanguage, 'ta-IN');
+    assert.equal(savedAgent.behaviorConfig.languagePolicy.dynamicSwitchEnabled, true);
+    assert.equal(savedAgent.behaviorConfig.languagePolicy.switchTrigger, 'user_request');
+    assert.ok(savedAgent.behaviorConfig.languagePolicy.supportedLanguages.includes('fr-FR'));
+    assert.equal(
+      savedAgent.behaviorConfig.guardrails.neverInventNotes,
+      'Do not fabricate blood test readings or dates.'
+    );
+    const serialized = JSON.stringify(patchRes.data).toLowerCase();
+    for (const term of PARTNER_LEAK_TERMS) {
+      assert.ok(!serialized.includes(term.toLowerCase()), `Unexpected partner term leak: ${term}`);
+    }
   });
 });

@@ -21,7 +21,9 @@ import { StatusLabel } from '../components/StatusBadge.tsx';
 import { formatDateDdMmmYyyy } from '../../shared/formatters.ts';
 import {
   CALL_TYPE_OPTIONS,
+  LANGUAGE_CATALOG,
   SPECIALIZATION_OPTIONS,
+  inferPrimaryLanguageCode,
   type AgentStudioPayload,
   type CallType,
   type KnowledgeFileSummary,
@@ -367,9 +369,10 @@ export const AgentsView: React.FC = () => {
     try {
       const cleanChangeNote =
         changeNoteInput.trim().length >= 2 ? changeNoteInput.trim() : 'Workspace studio update';
-      const inferredCode = draft.language.toLowerCase().includes('hi')
-        ? 'hi-IN'
-        : draft.languageCode || 'en-IN';
+      const inferredCode = inferPrimaryLanguageCode(
+        draft.language,
+        draft.behaviorConfig.languagePolicy
+      );
 
       if (isPlatformOwner) {
         await apiFetch(`/api/admin/agents/${studioAgent.id}`, {
@@ -447,7 +450,10 @@ export const AgentsView: React.FC = () => {
     setPreviewingVoice(true);
     setSaveError(null);
     try {
-      const languageCode = draft.language.toLowerCase().includes('hi') ? 'hi-IN' : 'en-IN';
+      const languageCode = inferPrimaryLanguageCode(
+        draft.language,
+        draft.behaviorConfig.languagePolicy
+      );
       const res = await apiFetch<{
         audioBase64: string | null;
         audioMime: string;
@@ -539,7 +545,7 @@ export const AgentsView: React.FC = () => {
       const cleanDefaultVoiceLabel =
         createVoiceLabel.trim() ||
         (selectedVoiceObj ? `${selectedVoiceObj.label} Voice` : `${createVoiceName || 'Studio'} Voice`);
-      const languageCode = createLanguage.toLowerCase().includes('hi') ? 'hi-IN' : 'en-IN';
+      const languageCode = inferPrimaryLanguageCode(createLanguage);
 
       const res = await apiFetch<{ agent: AgentItem }>('/api/admin/agents', {
         method: 'POST',
@@ -954,11 +960,21 @@ export const AgentsView: React.FC = () => {
                 onChange={(e) => setCreateLanguage(e.target.value)}
                 className="w-full rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-2 text-xs text-[var(--text-primary)]"
               >
-                {(catalog?.languages || ['en-IN / hi-IN', 'en-IN', 'hi-IN', 'en-US']).map((lang) => (
-                  <option key={lang} value={lang}>
-                    {lang}
-                  </option>
-                ))}
+                <option value="en-IN / hi-IN">Bilingual (en-IN / hi-IN)</option>
+                <optgroup label="Indian Languages">
+                  {LANGUAGE_CATALOG.filter((l) => l.region === 'indian').map((lang) => (
+                    <option key={lang.code} value={lang.code}>
+                      {lang.name} ({lang.code})
+                    </option>
+                  ))}
+                </optgroup>
+                <optgroup label="Foreign &amp; Global Languages">
+                  {LANGUAGE_CATALOG.filter((l) => l.region === 'foreign').map((lang) => (
+                    <option key={lang.code} value={lang.code}>
+                      {lang.name} ({lang.code})
+                    </option>
+                  ))}
+                </optgroup>
               </select>
             </div>
             <div className="sm:col-span-2">

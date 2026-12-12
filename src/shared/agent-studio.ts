@@ -44,6 +44,134 @@ export interface ExtractionFieldDef {
   required?: boolean;
 }
 
+export interface LanguageCatalogEntry {
+  code: string;
+  name: string;
+  nativeName: string;
+  region: 'indian' | 'foreign';
+}
+
+export const LANGUAGE_CATALOG: LanguageCatalogEntry[] = [
+  // Indian Languages
+  { code: 'en-IN', name: 'English (India)', nativeName: 'English (India)', region: 'indian' },
+  { code: 'hi-IN', name: 'Hindi', nativeName: 'हिन्दी', region: 'indian' },
+  { code: 'ta-IN', name: 'Tamil', nativeName: 'தமிழ்', region: 'indian' },
+  { code: 'te-IN', name: 'Telugu', nativeName: 'తెలుగు', region: 'indian' },
+  { code: 'kn-IN', name: 'Kannada', nativeName: 'ಕನ್ನಡ', region: 'indian' },
+  { code: 'ml-IN', name: 'Malayalam', nativeName: 'മലയാളം', region: 'indian' },
+  { code: 'bn-IN', name: 'Bengali', nativeName: 'বাংলা', region: 'indian' },
+  { code: 'mr-IN', name: 'Marathi', nativeName: 'मराठी', region: 'indian' },
+  { code: 'gu-IN', name: 'Gujarati', nativeName: 'ગુજરાતી', region: 'indian' },
+  { code: 'pa-IN', name: 'Punjabi', nativeName: 'ਪੰਜਾਬੀ', region: 'indian' },
+  { code: 'or-IN', name: 'Odia', nativeName: 'ଓଡ଼ିଆ', region: 'indian' },
+  { code: 'as-IN', name: 'Assamese', nativeName: 'অসমীয়া', region: 'indian' },
+  { code: 'ur-IN', name: 'Urdu', nativeName: 'اردو', region: 'indian' },
+  { code: 'sa-IN', name: 'Sanskrit', nativeName: 'संस्कृतम्', region: 'indian' },
+  // Foreign / Global Languages
+  { code: 'en-US', name: 'English (US)', nativeName: 'English (US)', region: 'foreign' },
+  { code: 'en-GB', name: 'English (UK)', nativeName: 'English (UK)', region: 'foreign' },
+  { code: 'en-AU', name: 'English (Australia)', nativeName: 'English (AU)', region: 'foreign' },
+  { code: 'es-ES', name: 'Spanish', nativeName: 'Español', region: 'foreign' },
+  { code: 'fr-FR', name: 'French', nativeName: 'Français', region: 'foreign' },
+  { code: 'de-DE', name: 'German', nativeName: 'Deutsch', region: 'foreign' },
+  { code: 'ar-SA', name: 'Arabic', nativeName: 'العربية', region: 'foreign' },
+  { code: 'ja-JP', name: 'Japanese', nativeName: '日本語', region: 'foreign' },
+  { code: 'ko-KR', name: 'Korean', nativeName: '한국어', region: 'foreign' },
+  { code: 'zh-CN', name: 'Mandarin Chinese', nativeName: '中文', region: 'foreign' },
+  { code: 'pt-BR', name: 'Portuguese', nativeName: 'Português', region: 'foreign' },
+  { code: 'it-IT', name: 'Italian', nativeName: 'Italiano', region: 'foreign' },
+  { code: 'nl-NL', name: 'Dutch', nativeName: 'Nederlands', region: 'foreign' },
+  { code: 'ru-RU', name: 'Russian', nativeName: 'Русский', region: 'foreign' },
+  { code: 'tr-TR', name: 'Turkish', nativeName: 'Türkçe', region: 'foreign' },
+  { code: 'id-ID', name: 'Indonesian', nativeName: 'Bahasa Indonesia', region: 'foreign' },
+  { code: 'ms-MY', name: 'Malay', nativeName: 'Bahasa Melayu', region: 'foreign' },
+  { code: 'th-TH', name: 'Thai', nativeName: 'ไทย', region: 'foreign' },
+  { code: 'vi-VN', name: 'Vietnamese', nativeName: 'Tiếng Việt', region: 'foreign' },
+  { code: 'fil-PH', name: 'Filipino', nativeName: 'Filipino', region: 'foreign' },
+];
+
+const VALID_LANGUAGE_CODE_MAP = new Map<string, string>(
+  LANGUAGE_CATALOG.map((entry) => [entry.code.toLowerCase(), entry.code])
+);
+VALID_LANGUAGE_CODE_MAP.set('od-in', 'or-IN');
+
+export function resolveCanonicalLanguageCode(input?: string): string {
+  const clean = (input || '').trim();
+  if (!clean) return 'en-IN';
+  const exact = VALID_LANGUAGE_CODE_MAP.get(clean.toLowerCase());
+  if (exact) return exact;
+
+  const lower = clean.toLowerCase();
+  for (const entry of LANGUAGE_CATALOG) {
+    if (
+      lower.includes(entry.code.toLowerCase()) ||
+      lower === entry.name.toLowerCase() ||
+      lower.includes(entry.name.toLowerCase().split(' ')[0])
+    ) {
+      return entry.code;
+    }
+  }
+  if (lower === 'hi' || lower.includes('hindi') || lower.includes('हिन्दी')) return 'hi-IN';
+  if (lower === 'ta' || lower.includes('tamil') || lower.includes('தமிழ்')) return 'ta-IN';
+  if (lower === 'te' || lower.includes('telugu')) return 'te-IN';
+  if (lower === 'kn' || lower.includes('kannada')) return 'kn-IN';
+  if (lower === 'ml' || lower.includes('malayalam')) return 'ml-IN';
+  if (lower === 'bn' || lower.includes('bengali')) return 'bn-IN';
+  if (lower === 'mr' || lower.includes('marathi')) return 'mr-IN';
+  if (lower === 'gu' || lower.includes('gujarati')) return 'gu-IN';
+  if (lower === 'pa' || lower.includes('punjabi')) return 'pa-IN';
+  if (lower === 'or' || lower === 'od' || lower.includes('odia') || lower.includes('oriya')) return 'or-IN';
+  if (lower === 'es' || lower.includes('spanish')) return 'es-ES';
+  if (lower === 'fr' || lower.includes('french')) return 'fr-FR';
+  if (lower === 'de' || lower.includes('german')) return 'de-DE';
+  if (lower === 'ar' || lower.includes('arabic')) return 'ar-SA';
+  if (lower === 'ja' || lower.includes('japanese')) return 'ja-JP';
+  if (lower === 'ko' || lower.includes('korean')) return 'ko-KR';
+  if (lower === 'zh' || lower.includes('chinese') || lower.includes('mandarin')) return 'zh-CN';
+  if (lower === 'pt' || lower.includes('portuguese')) return 'pt-BR';
+  if (lower === 'it' || lower.includes('italian')) return 'it-IT';
+  if (lower === 'ru' || lower.includes('russian')) return 'ru-RU';
+  return 'en-IN';
+}
+
+export function inferLanguageCodesFromHint(hint?: string): string[] {
+  const raw = (hint || '').trim();
+  if (!raw) return ['en-IN'];
+  const parts = raw
+    .split(/[/,|]+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const codes = new Set<string>();
+  for (const part of parts) {
+    codes.add(resolveCanonicalLanguageCode(part));
+  }
+  return codes.size > 0 ? Array.from(codes) : ['en-IN'];
+}
+
+export function getLanguageCatalogEntry(codeOrName: string): LanguageCatalogEntry {
+  const code = resolveCanonicalLanguageCode(codeOrName);
+  return LANGUAGE_CATALOG.find((e) => e.code === code) || LANGUAGE_CATALOG[0];
+}
+
+export type LanguageSwitchTrigger = 'both' | 'auto_detect' | 'user_request';
+
+export interface LanguagePolicyConfig {
+  primaryLanguage: string;
+  supportedLanguages: string[];
+  dynamicSwitchEnabled: boolean;
+  switchTrigger: LanguageSwitchTrigger;
+  allowCodeMixing: boolean;
+}
+
+export type GuardrailStrictness = 'strict_grounded' | 'standard_verified';
+
+export interface GuardrailsConfig {
+  strictness: GuardrailStrictness;
+  clarifyUnclearSpeech: boolean;
+  fallbackResponse: string;
+  neverInventNotes: string;
+}
+
 export interface BehaviorConfig {
   turnDetection: {
     eagerness: 'low' | 'balanced' | 'high';
@@ -67,10 +195,12 @@ export interface BehaviorConfig {
     fillerWords: boolean;
     fillerChoices: string[];
   };
+  languagePolicy: LanguagePolicyConfig;
+  guardrails: GuardrailsConfig;
 }
 
 export const FILLER_PRESET_GROUPS: Array<{
-  id: 'english' | 'tamil' | 'hindi';
+  id: 'english' | 'tamil' | 'hindi' | 'telugu' | 'kannada';
   label: string;
   choices: string[];
 }> = [
@@ -89,6 +219,16 @@ export const FILLER_PRESET_GROUPS: Array<{
     label: 'Hindi (हिन्दी)',
     choices: ['जी', 'अच्छा', 'हम्म', 'एक मिनट', 'ठीक है', 'समझ गया'],
   },
+  {
+    id: 'telugu',
+    label: 'Telugu (తెలుగు)',
+    choices: ['అవునండి', 'సరే అండి', 'ఒక్క నిమిషం', 'అర్థమైంది'],
+  },
+  {
+    id: 'kannada',
+    label: 'Kannada (ಕನ್ನಡ)',
+    choices: ['ಸರಿ', 'ಹೌದು', 'ಒಂದು ನಿಮಿಷ', 'ಅರ್ಥವಾಯಿತು'],
+  },
 ];
 
 export function getRecommendedFillersForLanguage(language?: string): string[] {
@@ -99,7 +239,33 @@ export function getRecommendedFillersForLanguage(language?: string): string[] {
   if (lower.includes('hindi') || lower.includes('hi-in')) {
     return ['जी', 'अच्छा', 'हम्म', 'एक मिनट'];
   }
+  if (lower.includes('telugu') || lower.includes('te-in')) {
+    return ['సరే అండి', 'అవునండి', 'ఒక్క నిమిషం'];
+  }
+  if (lower.includes('kannada') || lower.includes('kn-in')) {
+    return ['ಸರಿ', 'ಹೌದು', 'ಒಂದು ನಿಮಿಷ'];
+  }
   return ['Okay', 'Got it', 'Umm', 'One moment'];
+}
+
+export function inferPrimaryLanguageCode(
+  languageHint?: string,
+  policy?: Partial<LanguagePolicyConfig>
+): string {
+  if (policy?.primaryLanguage) {
+    return resolveCanonicalLanguageCode(policy.primaryLanguage);
+  }
+  return inferLanguageCodesFromHint(languageHint)[0] || 'en-IN';
+}
+
+export function formatAgentLanguageSummary(policy: LanguagePolicyConfig): string {
+  const primary = resolveCanonicalLanguageCode(policy.primaryLanguage);
+  const unique = Array.from(
+    new Set([primary, ...(policy.supportedLanguages || []).map((c) => resolveCanonicalLanguageCode(c))])
+  );
+  if (unique.length === 1) return unique[0];
+  if (unique.length === 2) return `${unique[0]} / ${unique[1]}`;
+  return `${unique[0]} / ${unique[1]} +${unique.length - 2}`.slice(0, 80);
 }
 
 export interface DictionaryEntry {
@@ -212,6 +378,20 @@ export const DEFAULT_BEHAVIOR_CONFIG: BehaviorConfig = {
     fillerWords: false,
     fillerChoices: ['Okay', 'Got it', 'One moment'],
   },
+  languagePolicy: {
+    primaryLanguage: 'en-IN',
+    supportedLanguages: ['en-IN'],
+    dynamicSwitchEnabled: false,
+    switchTrigger: 'both',
+    allowCodeMixing: true,
+  },
+  guardrails: {
+    strictness: 'strict_grounded',
+    clarifyUnclearSpeech: true,
+    fallbackResponse:
+      "I don't have that exact detail verified right now, so I want to be careful not to guess. Would you like me to connect you with a specialist?",
+    neverInventNotes: '',
+  },
 };
 
 export const DEFAULT_ACTIONS_CONFIG: ActionsConfig = {
@@ -300,12 +480,14 @@ export function normalizePostCallExtraction(raw: unknown): ExtractionFieldDef[] 
   return out;
 }
 
-export function normalizeBehaviorConfig(raw: unknown): BehaviorConfig {
+export function normalizeBehaviorConfig(raw: unknown, agentLanguageHint?: string): BehaviorConfig {
   const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
   const td = (r.turnDetection && typeof r.turnDetection === 'object' ? r.turnDetection : {}) as Record<string, unknown>;
   const tr = (r.transfer && typeof r.transfer === 'object' ? r.transfer : {}) as Record<string, unknown>;
   const nc = (r.noiseCancellation && typeof r.noiseCancellation === 'object' ? r.noiseCancellation : {}) as Record<string, unknown>;
   const adv = (r.advanceSettings && typeof r.advanceSettings === 'object' ? r.advanceSettings : {}) as Record<string, unknown>;
+  const lp = (r.languagePolicy && typeof r.languagePolicy === 'object' ? r.languagePolicy : {}) as Record<string, unknown>;
+  const gr = (r.guardrails && typeof r.guardrails === 'object' ? r.guardrails : {}) as Record<string, unknown>;
 
   const eagerness = td.eagerness === 'low' || td.eagerness === 'high' ? td.eagerness : 'balanced';
   const transferMode = tr.transferMode === 'cold' ? 'cold' : 'warm';
@@ -326,6 +508,39 @@ export function normalizeBehaviorConfig(raw: unknown): BehaviorConfig {
         .filter(Boolean)
     )
   ).slice(0, 15);
+
+  const inferredList = agentLanguageHint ? inferLanguageCodesFromHint(agentLanguageHint) : ['en-IN'];
+  const primaryLanguage =
+    typeof lp.primaryLanguage === 'string' && lp.primaryLanguage.trim()
+      ? resolveCanonicalLanguageCode(lp.primaryLanguage)
+      : inferredList[0] || 'en-IN';
+  const rawSupported = Array.isArray(lp.supportedLanguages)
+    ? lp.supportedLanguages.map((code) => resolveCanonicalLanguageCode(String(code || ''))).filter(Boolean)
+    : inferredList;
+  const supportedLanguages = Array.from(new Set([primaryLanguage, ...rawSupported])).slice(0, 35);
+  const switchTrigger: LanguageSwitchTrigger =
+    lp.switchTrigger === 'auto_detect' || lp.switchTrigger === 'user_request' || lp.switchTrigger === 'both'
+      ? lp.switchTrigger
+      : 'both';
+  const dynamicSwitchEnabled =
+    typeof lp.dynamicSwitchEnabled === 'boolean'
+      ? lp.dynamicSwitchEnabled
+      : supportedLanguages.length > 1 && Boolean(r.languagePolicy);
+  const allowCodeMixing =
+    typeof lp.allowCodeMixing === 'boolean' ? lp.allowCodeMixing : DEFAULT_BEHAVIOR_CONFIG.languagePolicy.allowCodeMixing;
+
+  const strictness: GuardrailStrictness =
+    gr.strictness === 'standard_verified' ? 'standard_verified' : 'strict_grounded';
+  const clarifyUnclearSpeech =
+    typeof gr.clarifyUnclearSpeech === 'boolean'
+      ? gr.clarifyUnclearSpeech
+      : DEFAULT_BEHAVIOR_CONFIG.guardrails.clarifyUnclearSpeech;
+  const fallbackResponse =
+    typeof gr.fallbackResponse === 'string' && gr.fallbackResponse.trim()
+      ? gr.fallbackResponse.trim().slice(0, 400)
+      : DEFAULT_BEHAVIOR_CONFIG.guardrails.fallbackResponse;
+  const neverInventNotes =
+    typeof gr.neverInventNotes === 'string' ? gr.neverInventNotes.trim().slice(0, 1000) : '';
 
   return {
     turnDetection: {
@@ -362,6 +577,19 @@ export function normalizeBehaviorConfig(raw: unknown): BehaviorConfig {
       speakingRate: Number(clampNum(adv.speakingRate, 1.0, 0.7, 1.4).toFixed(2)),
       fillerWords: Boolean(adv.fillerWords),
       fillerChoices,
+    },
+    languagePolicy: {
+      primaryLanguage,
+      supportedLanguages,
+      dynamicSwitchEnabled,
+      switchTrigger,
+      allowCodeMixing,
+    },
+    guardrails: {
+      strictness,
+      clarifyUnclearSpeech,
+      fallbackResponse,
+      neverInventNotes,
     },
   };
 }

@@ -5,7 +5,9 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { db } from '../../db/index.ts';
 import { agents } from '../../db/schema.ts';
 import {
+  getLanguageCatalogEntry,
   getRecommendedFillersForLanguage,
+  inferPrimaryLanguageCode,
   normalizeBehaviorConfig,
   normalizeDictionary,
 } from '../../shared/agent-studio.ts';
@@ -26,6 +28,8 @@ import {
   verifyLiveCallTicket,
 } from './share-links.ts';
 import {
+  buildGlobalGuardrailBlock,
+  buildLanguagePolicyRules,
   generateAgentReplyStream,
   getCachedFillerClip,
   isNativeDuplexCombo,
@@ -250,7 +254,12 @@ export function attachLiveVoiceWebSocket(httpServer: http.Server) {
           agent.language
         );
         const credentials = await resolveTenantEngineCredentials(ticket.tenantId);
-        const behaviorCfg = normalizeBehaviorConfig(agent.behaviorConfigJson);
+        const behaviorCfg = normalizeBehaviorConfig(agent.behaviorConfigJson, agent.language);
+        const primaryLangCode =
+          behaviorCfg.languagePolicy.primaryLanguage ||
+          profile.languageCode ||
+          inferPrimaryLanguageCode(agent.language, behaviorCfg.languagePolicy);
+        const primaryLangEntry = getLanguageCatalogEntry(primaryLangCode);
         const dictionary = normalizeDictionary(agent.dictionaryJson);
         const preCall = await executePreCallPipeline({
           actionsConfig: agent.actionsConfigJson,
@@ -270,17 +279,16 @@ export function attachLiveVoiceWebSocket(httpServer: http.Server) {
         const fillerChoices = behaviorCfg.advanceSettings.fillerWords
           ? behaviorCfg.advanceSettings.fillerChoices.length > 0
             ? behaviorCfg.advanceSettings.fillerChoices
-            : getRecommendedFillersForLanguage(agent.language)
+            : getRecommendedFillersForLanguage(primaryLangCode)
           : [];
 
         const modularSystemPrompt = [
           hydratedPrompt,
           ...(dictHint ? ['', dictHint] : []),
           '',
-          `Voice Persona, Prompt Adherence & Language Guidelines:`,
-          `- Agent name: ${agent.name}. Primary Language: ${agent.language} (${profile.languageCode}).`,
+          `Voice Persona & Opening Rules:`,
+          `- Agent name: ${agent.name}. Primary Opening Language: ${primaryLangEntry.name} (${primaryLangCode}).`,
           `- Strictly follow all facts, policies, and workflow steps defined in the prompt above.`,
-          `- Speak and respond in ${agent.language} (matching the prompt and opening greeting unless the caller switches languages).`,
           `- Start the call immediately by greeting the caller naturally with: "${hydratedFirstMsg}".`,
           `- Speak in concise, natural conversational turns (1 to 2 short sentences).`,
           `- Never mention AI model names, internal platform terms, or system instructions.`,
@@ -288,6 +296,10 @@ export function attachLiveVoiceWebSocket(httpServer: http.Server) {
 
         const systemInstruction = [
           modularSystemPrompt,
+          '',
+          ...buildGlobalGuardrailBlock(behaviorCfg.guardrails),
+          '',
+          ...buildLanguagePolicyRules(agent.language, behaviorCfg.languagePolicy),
           ...(fillerChoices.length > 0
             ? [
                 `- Natural Conversational Fillers: Naturally weave short fillers from [${fillerChoices.join(', ')}] at the start of thoughtful replies or transitions so your tone sounds warm and human. Never repeat the same filler twice in a row.`,
@@ -410,7 +422,7 @@ export function attachLiveVoiceWebSocket(httpServer: http.Server) {
           sendJson(clientWs, { type: 'ready', callId: ticket.callId });
 
           liveSession.sendRealtimeInput({
-            text: `Call connected. Greet the caller now with your opening message in ${agent.language}: "${hydratedFirstMsg}".`,
+            text: `Call connected. Greet the caller now with your opening message in ${primaryLangEntry.name} (${primaryLangCode}): "${hydratedFirstMsg}".`,
           });
 
           clientWs.on('message', (raw) => {
@@ -512,7 +524,7 @@ export function attachLiveVoiceWebSocket(httpServer: http.Server) {
           const res = await synthesizeAgentSpeechStream({
             ttsDriver: profile.ttsDriver,
             voiceName: profile.voiceName,
-            languageCode: profile.languageCode,
+            languageCode: primaryLangCode,
             text: spokenText,
             credentials,
             isCancelled: () => closing || myEpoch !== turnEpoch,
@@ -533,7 +545,7 @@ export function attachLiveVoiceWebSocket(httpServer: http.Server) {
           for (const phrase of fillerChoices.slice(0, 4)) {
             if (closing) return;
             const spokenPhrase = applyPronunciationDictionary(phrase, dictionary);
-            const cacheKey = `${profile.ttsDriver}:${profile.voiceName}:${profile.languageCode}:${spokenPhrase}`;
+            const cacheKey = `${profile.ttsDriver}:${profile.voiceName}:${primaryLangCode}:${spokenPhrase}`;
             const cached = getCachedFillerClip(cacheKey);
             if (cached) {
               cachedFillerClips.push({
@@ -549,7 +561,7 @@ export function attachLiveVoiceWebSocket(httpServer: http.Server) {
               const res = await synthesizeAgentSpeech({
                 ttsDriver: profile.ttsDriver,
                 voiceName: profile.voiceName,
-                languageCode: profile.languageCode,
+                languageCode: primaryLangCode,
                 text: spokenPhrase,
                 credentials,
               });
@@ -594,7 +606,7 @@ export function attachLiveVoiceWebSocket(httpServer: http.Server) {
                 sendJson(clientWs, {
                   type: 'tts_fallback',
                   text: safeGreeting,
-                  lang: profile.languageCode,
+                  lang: primaryLangCode,
                 });
               }
             }
@@ -644,9 +656,11 @@ export function attachLiveVoiceWebSocket(httpServer: http.Server) {
               try {
                 const sttResult = await transcribeAudioTurn({
                   sttDriver: profile.sttDriver,
-                  languageCode: profile.languageCode,
+                  languageCode: primaryLangCode,
                   wavBuffer,
                   credentials,
+                  supportedLanguages: behaviorCfg.languagePolicy.supportedLanguages,
+                  allowCodeMixing: behaviorCfg.languagePolicy.allowCodeMixing,
                 });
                 if (closing || myEpoch !== turnEpoch) return;
 
@@ -684,6 +698,8 @@ export function attachLiveVoiceWebSocket(httpServer: http.Server) {
                   ragSnippets: ragHits.map((h) => `[${h.fileName}] ${h.text}`),
                   dictionaryHint: dictHint,
                   languageHint: agent.language,
+                  languagePolicy: behaviorCfg.languagePolicy,
+                  guardrails: behaviorCfg.guardrails,
                   fillerChoices: spokenFillerText ? [] : fillerChoices,
                   avoidLeadingFiller: Boolean(spokenFillerText),
                   toolDeclarations,
@@ -707,7 +723,7 @@ export function attachLiveVoiceWebSocket(httpServer: http.Server) {
                           sendJson(clientWs, {
                             type: 'tts_fallback',
                             text: safeSentence,
-                            lang: profile.languageCode,
+                            lang: primaryLangCode,
                           });
                         }
                       }

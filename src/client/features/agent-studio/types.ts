@@ -241,6 +241,10 @@ export function buildInitialStudioDraft(
   catalog: VoiceCatalogResponse | null
 ): AgentStudioDraft {
   const prof = adminMeta?.engineProfile;
+  const behaviorConfig = normalizeBehaviorConfig(
+    agent.behaviorConfig || DEFAULT_BEHAVIOR_CONFIG,
+    agent.language
+  );
   return {
     name: agent.name,
     callType: agent.callType || 'both',
@@ -254,14 +258,14 @@ export function buildInitialStudioDraft(
     enableRag: Boolean(agent.enableRag),
     callDynamics: agent.callDynamics || { ...DEFAULT_CALL_DYNAMICS },
     postCallExtraction: agent.postCallExtraction || [],
-    behaviorConfig: normalizeBehaviorConfig(agent.behaviorConfig || DEFAULT_BEHAVIOR_CONFIG),
+    behaviorConfig,
     dictionary: agent.dictionary || [],
     actionsConfig: agent.actionsConfig || { ...DEFAULT_ACTIONS_CONFIG },
     sttDriver: prof?.sttDriver || catalog?.stt[0]?.code || '',
     llmDriver: prof?.llmDriver || catalog?.llm[0]?.code || '',
     ttsDriver: prof?.ttsDriver || catalog?.tts[0]?.code || '',
     voiceName: prof?.voiceName || '',
-    languageCode: prof?.languageCode || 'en-IN',
+    languageCode: prof?.languageCode || behaviorConfig.languagePolicy.primaryLanguage || 'en-IN',
   };
 }
 
